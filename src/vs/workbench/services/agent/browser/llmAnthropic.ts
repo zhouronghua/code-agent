@@ -13,8 +13,9 @@ import {
 } from '../common/agentModels';
 
 interface AnthropicContentBlock {
-	type: 'text' | 'tool_use';
+	type: 'text' | 'tool_use' | 'thinking';
 	text?: string;
+	thinking?: string;
 	id?: string;
 	name?: string;
 	input?: Record<string, unknown>;
@@ -78,6 +79,10 @@ export class AnthropicProvider implements ILLMProvider {
 	private readonly _apiKey: string;
 	private readonly _apiBase: string;
 	private readonly _model: string;
+	/** Completion budget; Anthropic requires `max_tokens` on every request. */
+	private readonly _maxTokens: number;
+	/** `thinking` config from models.json (deep thinking is on by default). */
+	private readonly _thinking?: { type: string; budget_tokens?: number };
 	/**
 	 * Set once the endpoint rejected a cache_control breakpoint (e.g. a gateway
 	 * proxy that does not implement the prompt-caching extension). Caching is an
@@ -86,11 +91,44 @@ export class AnthropicProvider implements ILLMProvider {
 	 */
 	private _cachingDisabled = false;
 	private _cachingDisabledReason: string | undefined;
+	/**
+	 * Set once the endpoint rejected the `thinking` parameter. Extended thinking
+	 * is an accelerator the endpoint need not implement, so a rejection degrades
+	 * to a plain request instead of failing the task.
+	 */
+	private _thinkingDisabled = false;
+	private _thinkingDisabledReason: string | undefined;
+	/**
+	 * Set when the endpoint rejected `temperature` while thinking was enabled.
+	 * The Anthropic spec only allows `temperature: 1` with extended thinking, so
+	 * the retry pins it to 1 instead of dropping thinking.
+	 */
+	private _forceTemperatureOne = false;
 
 	constructor(config: IAgentConfig) {
 		this._apiKey = config.apiKey;
 		this._apiBase = config.apiBase || 'https://api.anthropic.com';
 		this._model = config.model || 'claude-sonnet-4-20250514';
+		this._maxTokens = config.maxOutputTokens && config.maxOutputTokens > 0
+			? config.maxOutputTokens
+			: 4096;
+		this._thinking = config.thinking;
+	}
+
+	/**
+	 * The Messages endpoint.
+	 *
+	 * `apiBase` may arrive in any of the shapes a models.json can produce —
+	 * `https://api.anthropic.com`, `https://host/v1`, or the full
+	 * `https://host/v1/messages` — so the path is only appended when it is not
+	 * already there. Blindly appending `/v1/messages` is what turned a correct
+	 * `.../v1/messages` config into `.../v1/messages/v1/messages`.
+	 */
+	get messagesUrl(): string {
+		const base = this._apiBase.replace(/\/+$/, '');
+		if (/\/v1\/messages$/.test(base) || /\/messages$/.test(base)) return base;
+		if (/\/v1$/.test(base)) return `${base}/messages`;
+		return `${base}/v1/messages`;
 	}
 
 	/** True when prompt caching was rejected by this endpoint and switched off. */
@@ -101,6 +139,35 @@ export class AnthropicProvider implements ILLMProvider {
 	/** Why caching was switched off (kept for logs/diagnostics). */
 	get promptCachingDisabledReason(): string | undefined {
 		return this._cachingDisabledReason;
+	}
+
+	/** True when extended thinking was rejected by this endpoint and switched off. */
+	get thinkingDisabled(): boolean {
+		return this._thinkingDisabled;
+	}
+
+	/** Why thinking was switched off (kept for logs/diagnostics). */
+	get thinkingDisabledReason(): string | undefined {
+		return this._thinkingDisabledReason;
+	}
+
+	/**
+	 * The `thinking` block to send, or undefined when thinking is off.
+	 *
+	 * The Messages API requires `budget_tokens` (>= 1024) for extended thinking;
+	 * a bare `{"type":"enabled"}` is silently ignored by gateways, which is why
+	 * deep thinking appeared to be configured but never happened. When
+	 * models.json does not pin a budget, half of the completion budget (capped
+	 * at 8k) is used, leaving room for the actual answer.
+	 */
+	private _thinkingBody(): Record<string, unknown> | undefined {
+		if (!this._thinking || this._thinkingDisabled) return undefined;
+		if (this._thinking.type !== 'enabled') return { ...this._thinking };
+		const explicit = this._thinking.budget_tokens;
+		const budget = explicit && explicit >= 1024
+			? explicit
+			: Math.max(1024, Math.min(Math.floor(this._maxTokens / 2), 8192));
+		return { type: 'enabled', budget_tokens: budget };
 	}
 
 	/** Build the request payload. `cache` toggles the prompt-caching breakpoints. */
@@ -115,12 +182,20 @@ export class AnthropicProvider implements ILLMProvider {
 		cache: boolean,
 	): Record<string, unknown> {
 		const { messages, systemMessage, tools, temperature, stream } = options;
+		const thinking = this._thinkingBody();
+		// `max_tokens` must exceed the thinking budget, otherwise the API rejects
+		// the request before the model can answer.
+		const budget = thinking && typeof thinking.budget_tokens === 'number'
+			? thinking.budget_tokens
+			: 0;
 		const body: Record<string, unknown> = {
 			model: this._model,
-			max_tokens: 4096,
-			temperature,
+			max_tokens: Math.max(this._maxTokens, budget + 1024),
+			temperature: this._forceTemperatureOne ? 1 : temperature,
 			messages: this._convertMessages(messages, cache),
 		};
+
+		if (thinking) body.thinking = thinking;
 
 		if (systemMessage) {
 			body.system = cache
@@ -141,14 +216,19 @@ export class AnthropicProvider implements ILLMProvider {
 	}
 
 	/**
-	 * Send one /v1/messages request, degrading transparently to a cache-free
-	 * payload when the endpoint rejects the cache breakpoints.
+	 * Send one /v1/messages request, degrading transparently when the endpoint
+	 * rejects an optional extension:
+	 *   1. `cache_control` breakpoints → retry without caching;
+	 *   2. `thinking` → retry without extended thinking;
+	 *   3. `temperature` alongside thinking → retry with `temperature: 1`.
+	 * Each repair is independent, so a gateway that rejects two of them still
+	 * ends up with a working request.
 	 */
 	private async _request(
 		build: (cache: boolean) => Record<string, unknown>,
 		useCache: boolean,
 	): Promise<Response> {
-		const send = (cache: boolean) => fetch(`${this._apiBase}/v1/messages`, {
+		const send = (cache: boolean) => fetch(this.messagesUrl, {
 			method: 'POST',
 			headers: {
 				'Content-Type': 'application/json',
@@ -158,21 +238,46 @@ export class AnthropicProvider implements ILLMProvider {
 			body: JSON.stringify(build(cache)),
 		});
 
-		const response = await send(useCache);
+		let cache = useCache;
+		let response = await send(cache);
 		if (response.ok) return response;
+		let errorText = await response.text();
 
-		const errorText = await response.text();
-		if (useCache && response.status === 400 && /cache_control|cache-control/i.test(errorText)) {
+		if (cache && response.status === 400 && /cache_control|cache-control/i.test(errorText)) {
 			this._cachingDisabled = true;
 			this._cachingDisabledReason = errorText.slice(0, 300);
 			console.warn(
 				`[Anthropic] endpoint rejected prompt caching (400) — retrying without ` +
 				`cache breakpoints: ${errorText.slice(0, 200)}`
 			);
-			const retry = await send(false);
-			if (retry.ok) return retry;
-			throw new Error(`Anthropic API error ${retry.status}: ${await retry.text()}`);
+			cache = false;
+			response = await send(cache);
+			if (response.ok) return response;
+			errorText = await response.text();
 		}
+
+		if (response.status === 400 && this._thinkingBody() && /thinking/i.test(errorText)) {
+			// `temperature` + thinking is a spec violation, not a missing feature:
+			// pin temperature to 1 and keep deep thinking on.
+			if (/temperature/i.test(errorText) && !this._forceTemperatureOne) {
+				this._forceTemperatureOne = true;
+				console.warn(
+					`[Anthropic] endpoint rejected temperature with thinking (400) — ` +
+					`retrying with temperature=1: ${errorText.slice(0, 200)}`
+				);
+			} else {
+				this._thinkingDisabled = true;
+				this._thinkingDisabledReason = errorText.slice(0, 300);
+				console.warn(
+					`[Anthropic] endpoint rejected the 'thinking' parameter (400) — ` +
+					`retrying without extended thinking: ${errorText.slice(0, 200)}`
+				);
+			}
+			response = await send(cache);
+			if (response.ok) return response;
+			errorText = await response.text();
+		}
+
 		throw new Error(`Anthropic API error ${response.status}: ${errorText}`);
 	}
 
@@ -263,11 +368,15 @@ export class AnthropicProvider implements ILLMProvider {
 
 	private _parseResponse(content: AnthropicContentBlock[], usage?: ILlmUsage): IAgentMessage {
 		let textContent = '';
+		let reasoningContent = '';
 		const toolCalls: IAgentMessage['toolCalls'] = [];
 
 		for (const block of content) {
 			if (block.type === 'text' && block.text) {
 				textContent += block.text;
+			} else if (block.type === 'thinking' && block.thinking) {
+				// Extended thinking: keep it for the log/UI, never as the answer.
+				reasoningContent += block.thinking;
 			} else if (block.type === 'tool_use' && block.id && block.name) {
 				toolCalls!.push({
 					id: block.id,
@@ -279,6 +388,7 @@ export class AnthropicProvider implements ILLMProvider {
 
 		return createMessage(MessageRole.Assistant, textContent, {
 			toolCalls: toolCalls!.length > 0 ? toolCalls : undefined,
+			reasoningContent: reasoningContent || undefined,
 			usage,
 		});
 	}

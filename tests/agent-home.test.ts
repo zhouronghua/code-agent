@@ -27,7 +27,7 @@ import {
 	newAgentHomeDir,
 } from 'vs/workbench/contrib/agent/common/agentHome';
 import { SkillsLoader } from 'vs/workbench/contrib/agent/common/agentSkills';
-import { loadConfig } from 'vs/workbench/contrib/agent/common/agentConfig';
+import { loadConfig, providerForVendor, apiBaseFor, modelEntryToProfile } from 'vs/workbench/contrib/agent/common/agentConfig';
 
 let passed = 0;
 let failed = 0;
@@ -402,12 +402,75 @@ function testSkillDiscovery(): void {
 	fs.rmSync(dir, { recursive: true, force: true });
 }
 
+/**
+ * models.json → profile mapping.
+ *
+ * Regression guard for the Claude entries that failed with
+ * `OpenAI API error 404: 404 page not found`: `vendor` was ignored (so the
+ * OpenAI provider was always used), `model`/`baseUrl` were dropped, and the
+ * `/v1/messages` endpoint suffix was kept, so the OpenAI provider appended
+ * `/chat/completions` to it.
+ */
+function testModelsJsonProfiles(): void {
+	console.log('\n[models.json → profile]');
+
+	// vendor selects the API protocol, not the model family.
+	eq(providerForVendor('anthropic'), 'anthropic', 'vendor "anthropic" selects the Messages-API provider');
+	eq(providerForVendor('Anthropic'), 'anthropic', 'vendor matching is case-insensitive');
+	eq(providerForVendor('claude'), 'anthropic', 'vendor "claude" is treated as anthropic');
+	eq(providerForVendor('ollama'), 'ollama', 'vendor "ollama" selects the Ollama provider');
+	eq(providerForVendor('enflameapi'), 'openai', 'vendor "enflameapi" stays OpenAI-compatible');
+	eq(providerForVendor('custom'), 'openai', 'vendor "custom" stays OpenAI-compatible');
+	eq(providerForVendor(undefined), 'openai', 'a missing vendor defaults to OpenAI-compatible');
+
+	// Endpoint suffix stripping: every provider appends its own path.
+	eq(apiBaseFor({ url: 'https://api.enflame.cn/v1/chat/completions' }), 'https://api.enflame.cn/v1',
+		'/chat/completions is stripped');
+	eq(apiBaseFor({ url: 'https://testapi2.enflame.cn/v1/messages' }), 'https://testapi2.enflame.cn',
+		'/v1/messages is stripped (the Claude 404 regression)');
+	eq(apiBaseFor({ url: 'https://host/messages' }), 'https://host', 'a bare /messages suffix is stripped');
+	eq(apiBaseFor({ url: 'https://host/api/chat' }), 'https://host', 'the Ollama /api/chat suffix is stripped');
+	eq(apiBaseFor({ url: 'https://host/v1/messages', baseUrl: 'https://other' }), 'https://other',
+		'baseUrl takes precedence over url');
+	eq(apiBaseFor({ url: 'https://host/v1/chat/completions/' }), 'https://host/v1',
+		'a trailing slash after the endpoint is tolerated');
+
+	// Full entry → profile.
+	const claude = modelEntryToProfile({
+		id: 'anthropic/claude-opus-4-8',
+		vendor: 'anthropic',
+		apiKey: 'k',
+		url: 'https://testapi2.enflame.cn/v1/messages',
+		model: 'claude-opus-4-8',
+		baseUrl: 'https://testapi2.enflame.cn',
+		maxInputTokens: 1000000,
+		maxOutputTokens: 64000,
+		supportsReasoning: true,
+		thinking: { type: 'enabled' },
+	});
+	eq(claude.provider, 'anthropic', 'a Claude entry resolves to the anthropic provider');
+	eq(claude.model, 'claude-opus-4-8', 'the `model` field wins over the prefixed `id`');
+	eq(claude.api_base, 'https://testapi2.enflame.cn', 'baseUrl becomes api_base');
+	eq(claude.max_output_tokens, 64000, 'maxOutputTokens is carried over');
+	eq(claude.thinking?.type, 'enabled', 'thinking config is carried over');
+
+	const noModelField = modelEntryToProfile({
+		id: 'gpt-5.4', vendor: 'enflameapi', apiKey: 'k',
+		url: 'https://api.enflame.cn/v1/chat/completions',
+		maxInputTokens: 1000, maxOutputTokens: 100,
+	});
+	eq(noModelField.model, 'gpt-5.4', 'without a `model` field the id is used as the model name');
+	eq(noModelField.provider, 'openai', 'an enflameapi entry keeps the OpenAI provider');
+	eq(noModelField.api_base, 'https://api.enflame.cn/v1', 'the OpenAI base keeps its /v1 segment');
+}
+
 function main(): void {
 	testHomeResolution();
 	testLegacyMigration();
 	testMigrationChain();
 	testAgentMdRules();
 	testSkillDiscovery();
+	testModelsJsonProfiles();
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);
 }

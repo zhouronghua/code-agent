@@ -159,7 +159,7 @@ export interface IAgentConfig {
 	/** Whether the model supports provider thinking/reasoning mode. */
 	supportsReasoning?: boolean;
 	/** Provider-specific thinking configuration from models.json. */
-	thinking?: { type: string };
+	thinking?: { type: string; budget_tokens?: number };
 	maxSteps: number;
 	maxContextTokens: number;
 	maxOutputTokens: number;

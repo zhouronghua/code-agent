@@ -798,6 +798,152 @@ async function testUnsupportedThinkingParam(): Promise<void> {
 	await new Promise<void>(resolve => server.close(() => resolve()));
 }
 
+/**
+ * Anthropic provider: endpoint derivation + deep-thinking payload.
+ *
+ * Regression guard for the Claude entries in models.json: the provider used to
+ * append `/v1/messages` unconditionally, so a config that already pointed at
+ * `.../v1/messages` produced `.../v1/messages/v1/messages` → 404. It also
+ * hard-coded `max_tokens: 4096` and never sent `thinking`, so "deep thinking"
+ * was configured but never requested.
+ */
+async function testAnthropicEndpointAndThinking(): Promise<void> {
+	console.log('\n[anthropic endpoint + thinking]');
+
+	const { AnthropicProvider } = await import('vs/workbench/services/agent/browser/llmAnthropic');
+
+	const mk = (over: Partial<IAgentConfig> = {}) => new AnthropicProvider({
+		...makeConfig('claude-opus-4-8'),
+		provider: 'anthropic',
+		...over,
+	} as IAgentConfig);
+
+	eq(mk({ apiBase: 'https://api.anthropic.com' }).messagesUrl,
+		'https://api.anthropic.com/v1/messages', 'a bare host gets /v1/messages appended');
+	eq(mk({ apiBase: 'https://testapi2.enflame.cn/v1/messages' }).messagesUrl,
+		'https://testapi2.enflame.cn/v1/messages', 'a full /v1/messages base is not doubled');
+	eq(mk({ apiBase: 'https://testapi2.enflame.cn/v1' }).messagesUrl,
+		'https://testapi2.enflame.cn/v1/messages', 'a /v1 base gets /messages appended');
+	eq(mk({ apiBase: 'https://testapi2.enflame.cn/v1/messages/' }).messagesUrl,
+		'https://testapi2.enflame.cn/v1/messages', 'a trailing slash is tolerated');
+
+	// Deep thinking is on by default and carries a real budget_tokens, which the
+	// Messages API requires (a bare {"type":"enabled"} is silently ignored).
+	const thinkingProvider = mk({ thinking: { type: 'enabled' }, maxOutputTokens: 64000 });
+	const body = (thinkingProvider as unknown as {
+		_buildBody: (o: Record<string, unknown>, c: boolean) => Record<string, unknown>;
+	})._buildBody({ messages: [createMessage(MessageRole.User, 'hi')], temperature: 0 }, false);
+	const thinking = body.thinking as { type: string; budget_tokens?: number } | undefined;
+	eq(thinking?.type, 'enabled', 'thinking is sent when models.json enables it');
+	ok(typeof thinking?.budget_tokens === 'number' && thinking.budget_tokens >= 1024,
+		`thinking carries a budget_tokens >= 1024 (got ${thinking?.budget_tokens})`);
+	ok((body.max_tokens as number) > (thinking?.budget_tokens ?? 0),
+		'max_tokens exceeds the thinking budget');
+	eq(body.max_tokens, 64000, 'max_tokens follows maxOutputTokens instead of a hard-coded 4096');
+
+	const explicit = mk({ thinking: { type: 'enabled', budget_tokens: 2048 }, maxOutputTokens: 64000 });
+	const explicitBody = (explicit as unknown as {
+		_buildBody: (o: Record<string, unknown>, c: boolean) => Record<string, unknown>;
+	})._buildBody({ messages: [createMessage(MessageRole.User, 'hi')], temperature: 0 }, false);
+	eq((explicitBody.thinking as { budget_tokens?: number }).budget_tokens, 2048,
+		'an explicit budget_tokens from models.json is respected');
+
+	const noThinking = mk({ maxOutputTokens: 8000 });
+	const plainBody = (noThinking as unknown as {
+		_buildBody: (o: Record<string, unknown>, c: boolean) => Record<string, unknown>;
+	})._buildBody({ messages: [createMessage(MessageRole.User, 'hi')], temperature: 0 }, false);
+	eq(plainBody.thinking, undefined, 'no thinking block when models.json does not enable it');
+	eq(plainBody.max_tokens, 8000, 'max_tokens still follows the config without thinking');
+}
+
+/**
+ * Anthropic provider degradation: a gateway that rejects an optional extension
+ * must not fail the task. Each repair is independent:
+ *   - `thinking` rejected        → retry without extended thinking;
+ *   - `temperature` + thinking   → retry with temperature=1 (spec requires it);
+ *   - `cache_control` rejected   → retry without cache breakpoints.
+ */
+async function testAnthropicDegradation(): Promise<void> {
+	console.log('\n[anthropic degradation]');
+	const http = await import('node:http');
+	const { AnthropicProvider } = await import('vs/workbench/services/agent/browser/llmAnthropic');
+
+	const run = async (
+		label: string,
+		reject: (body: Record<string, unknown>) => string | undefined,
+		expect: (bodies: Array<Record<string, unknown>>, provider: InstanceType<typeof AnthropicProvider>) => void,
+	) => {
+		const bodies: Array<Record<string, unknown>> = [];
+		const server = http.createServer((req, res) => {
+			let raw = '';
+			req.on('data', c => { raw += c; });
+			req.on('end', () => {
+				let body: Record<string, unknown> = {};
+				try { body = JSON.parse(raw); } catch { /* ignore */ }
+				bodies.push(body);
+				const err = reject(body);
+				if (err) {
+					res.writeHead(400, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: err } }));
+					return;
+				}
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({
+					id: 'msg_mock', type: 'message', role: 'assistant', model: body.model,
+					content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn',
+					usage: { input_tokens: 10, output_tokens: 5 },
+				}));
+			});
+		});
+		await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+		const port = (server.address() as { port: number }).port;
+		const provider = new AnthropicProvider({
+			...makeConfig('claude-opus-4-8'),
+			provider: 'anthropic',
+			apiBase: `http://127.0.0.1:${port}`,
+			maxOutputTokens: 64000,
+			thinking: { type: 'enabled' },
+		} as IAgentConfig);
+		const reply = await provider.complete([createMessage(MessageRole.User, 'hi')]);
+		eq(reply.content, 'ok', `${label}: the task still gets its answer`);
+		expect(bodies, provider);
+		await new Promise<void>(r => server.close(() => r()));
+	};
+
+	await run(
+		'a gateway without the thinking param',
+		b => (b.thinking ? "Unknown parameter: 'thinking'." : undefined),
+		(bodies, provider) => {
+			eq(bodies.length, 2, 'the request is resent once without thinking');
+			ok(bodies[0].thinking !== undefined, 'the first attempt carries thinking');
+			eq(bodies[1].thinking, undefined, 'the retry drops thinking');
+			eq(provider.thinkingDisabled, true, 'thinking is remembered as unsupported');
+		},
+	);
+
+	await run(
+		'a gateway that rejects temperature with thinking',
+		b => (b.thinking && b.temperature !== 1
+			? 'temperature may only be set to 1 when thinking is enabled'
+			: undefined),
+		bodies => {
+			eq(bodies.length, 2, 'the request is resent once');
+			eq(bodies[1].temperature, 1, 'the retry pins temperature to 1');
+			ok(bodies[1].thinking !== undefined, 'deep thinking is kept, not dropped');
+		},
+	);
+
+	await run(
+		'a gateway without prompt caching',
+		b => (JSON.stringify(b).includes('cache_control') ? 'unexpected field cache_control' : undefined),
+		(bodies, provider) => {
+			eq(bodies.length, 2, 'the request is resent once without cache breakpoints');
+			ok(!JSON.stringify(bodies[1]).includes('cache_control'), 'the retry has no cache_control');
+			eq(provider.promptCachingDisabled, true, 'caching is remembered as unsupported');
+		},
+	);
+}
+
 async function main(): Promise<void> {
 	await testDegenerateReasoningDetection();
 	testReportFormatting();
@@ -809,6 +955,8 @@ async function main(): Promise<void> {
 	await testThinkingEchoBackOnRecovery();
 	await testRateLimitFallback();
 	await testUnsupportedThinkingParam();
+	await testAnthropicEndpointAndThinking();
+	await testAnthropicDegradation();
 
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);

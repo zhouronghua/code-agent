@@ -59,7 +59,7 @@ interface ConfigProfile {
 	max_input_tokens?: number;
 	max_output_tokens?: number;
 	supports_reasoning?: boolean;
-	thinking?: { type: string };
+	thinking?: { type: string; budget_tokens?: number };
 }
 
 /**
@@ -130,18 +130,30 @@ interface ConfigFile {
 }
 
 // CodeBuddy-compatible models.json entry
-interface ModelEntry {
+export interface ModelEntry {
 	id: string;
 	name?: string;
+	/**
+	 * API protocol of the endpoint, NOT the model family: `anthropic` means the
+	 * Messages API (`/v1/messages`), `ollama` means `/api/chat`, and anything
+	 * else (`openai`, `enflameapi`, `custom`, …) means an OpenAI-compatible
+	 * `/chat/completions`. Ignoring this field is what silently routed the
+	 * Claude entries through the OpenAI provider and produced a 404.
+	 */
 	vendor?: string;
 	apiKey: string;
+	/** Full endpoint URL, e.g. `https://host/v1/chat/completions`. */
 	url: string;
+	/** Optional explicit base URL; takes precedence over `url`. */
+	baseUrl?: string;
+	/** Optional real model name to send; defaults to `id`. */
+	model?: string;
 	maxInputTokens: number;
 	maxOutputTokens: number;
 	supportsToolCall?: boolean;
 	supportsImages?: boolean;
 	supportsReasoning?: boolean;
-	thinking?: { type: string };
+	thinking?: { type: string; budget_tokens?: number };
 	maxTokens?: number;
 }
 
@@ -340,15 +352,49 @@ function findModelsJson(): string | undefined {
 	return candidates.find(p => fs.existsSync(p));
 }
 
+/**
+ * Map a models.json `vendor` to a code-agent provider.
+ *
+ * `vendor` describes the API protocol, not the model family, so `anthropic`
+ * must select the Messages-API provider. Everything unknown falls back to the
+ * OpenAI-compatible provider, which is what all the enflameapi entries use.
+ */
+export function providerForVendor(vendor: string | undefined): string {
+	const v = (vendor || '').trim().toLowerCase();
+	if (v === 'anthropic' || v === 'claude') return 'anthropic';
+	if (v === 'ollama') return 'ollama';
+	return 'openai';
+}
+
+/**
+ * Derive the provider base URL from a models.json entry.
+ *
+ * `url` in a CodeBuddy-style file is the FULL endpoint, but every provider
+ * appends its own path (`/chat/completions`, `/v1/messages`, `/api/chat`), so
+ * the endpoint suffix has to be stripped first. Missing this is exactly what
+ * broke the Claude entries: `https://host/v1/messages` was kept verbatim and
+ * the OpenAI provider appended `/chat/completions` to it, giving
+ * `https://host/v1/messages/chat/completions` → `404 page not found`.
+ */
+export function apiBaseFor(entry: Pick<ModelEntry, 'url' | 'baseUrl'>): string {
+	const raw = (entry.baseUrl || entry.url || '').trim();
+	return raw
+		.replace(/\/chat\/completions\/?$/, '')
+		.replace(/\/v1\/messages\/?$/, '')
+		.replace(/\/messages\/?$/, '')
+		.replace(/\/api\/chat\/?$/, '')
+		.replace(/\/+$/, '');
+}
+
 /** Convert a models.json ModelEntry to a ConfigProfile */
-function modelEntryToProfile(entry: ModelEntry): ConfigProfile {
-	// Strip /chat/completions suffix if present, to get base URL
-	const apiBase = entry.url.replace(/\/chat\/completions\/?$/, '');
+export function modelEntryToProfile(entry: ModelEntry): ConfigProfile {
 	return {
-		provider: 'openai',
-		model: entry.id,
+		provider: providerForVendor(entry.vendor),
+		// `model` is the name the API expects; `id` is only the local profile key
+		// (it may carry a vendor prefix such as `anthropic/claude-opus-4-8`).
+		model: entry.model || entry.id,
 		api_key: entry.apiKey,
-		api_base: apiBase,
+		api_base: apiBaseFor(entry) || undefined,
 		max_input_tokens: entry.maxInputTokens,
 		max_output_tokens: entry.maxOutputTokens || entry.maxTokens,
 		supports_reasoning: entry.supportsReasoning,
