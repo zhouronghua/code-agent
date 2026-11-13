@@ -134,13 +134,30 @@ export function findAgentHomeFile(relative: string): string | undefined {
 }
 
 /**
- * Claude-style instruction files, in load order: the global `~/.agents/agent.md`,
- * its legacy equivalents, then `<project>/.agents/agent.md` followed by the
- * previous `<project>/.agent/agent.md`. Missing files are skipped by the caller.
+ * Claude-style instruction files, in load order: the global `agent.md` from the
+ * home that OWNS the configuration, then `<project>/.agents/agent.md` followed
+ * by the previous `<project>/.agent/agent.md`. Missing files are skipped by the
+ * caller.
+ *
+ * The global file is resolved with `findAgentHomeFile()` — the newest home that
+ * actually has one — instead of mapping every home dir to `agent.md`. The
+ * migration COPIES `agent.md` into `~/.agents` and leaves the legacy
+ * `~/.agent/agent.md` behind as a real (now stale) file; only the data
+ * directories become symlinks. Loading every home therefore injected the whole
+ * global rule set TWICE into every prompt (measured: `extraSystemPrompt` 63367
+ * chars with the global-rule heading and `## 1. 代码修改后工作流` each appearing
+ * twice, ~14.6 KB of duplicated instructions per request).
+ *
+ * The project pair is a different contract and keeps loading both, in order, so
+ * the newer `.agents` file can override the previous `.agent` one.
  */
 export function agentInstructionFiles(cwd: string = process.cwd()): string[] {
+	// One global file, from the home that owns it. `findAgentHomeFile` picks the
+	// newest home that actually has one; when none does, the newest home still
+	// names the candidate path (callers skip missing files).
+	const global = findAgentHomeFile('agent.md') ?? path.join(agentHomeDirs()[0], 'agent.md');
 	const files = [
-		...agentHomeDirs().map(dir => path.join(dir, 'agent.md')),
+		global,
 		path.join(cwd, PROJECT_AGENT_HOME_NAME, 'agent.md'),
 		path.join(cwd, PREVIOUS_AGENT_HOME_NAME, 'agent.md'),
 	];

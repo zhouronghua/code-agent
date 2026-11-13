@@ -288,6 +288,82 @@ function testMigrationChain(): void {
 	}
 }
 
+/**
+ * The global `agent.md` must be loaded ONCE, from the home that owns it.
+ *
+ * `migrateAgentHome()` COPIES `agent.md` into `~/.agents` and leaves the legacy
+ * `~/.agent/agent.md` behind as a real (now stale) file — only the data
+ * directories become symlinks. `agentInstructionFiles()` then mapped every home
+ * dir to `agent.md` and de-duplicated by exact path string, so both copies
+ * loaded as always-apply rules and the ENTIRE global rule set was injected
+ * twice into every prompt.
+ *
+ * Measured on the benchmark's own task logs: `extraSystemPrompt` was 63367
+ * chars and contained the global-rule heading twice and `## 1. 代码修改后工作流`
+ * twice. That is ~14.6 KB of duplicated instructions on every request of every
+ * task — pure prompt tokens, and a second copy of rules the model must
+ * reconcile.
+ *
+ * `findAgentHomeFile('agent.md')` already returns only the newest home's file,
+ * so the two functions disagreed about the same question.
+ */
+function testAgentMdNotDuplicated(): void {
+	console.log('\n[2c] the global agent.md loads once, from the home that owns it');
+
+	const fakeHome = tmpDir('agentmd-dup');
+	try {
+		withFakeHome(fakeHome, () => {
+			const previous = path.join(fakeHome, '.agent');
+			const fresh = path.join(fakeHome, '.agents');
+			fs.mkdirSync(previous, { recursive: true });
+			fs.writeFileSync(path.join(previous, 'agent.md'), '# 全局规则\n\n旧的一份。\n');
+
+			// Before the migration the legacy home is the only source — it must load.
+			// (`agentInstructionFiles` returns candidates; the loader skips missing ones.)
+			const existingGlobals = (cwd: string) => agentInstructionFiles(cwd)
+				.filter(f => !f.startsWith(cwd) && fs.existsSync(f));
+			eq(existingGlobals('/work/project').join(','), path.join(previous, 'agent.md'),
+				'a not-yet-migrated install still loads ~/.agent/agent.md');
+
+			migrateLegacyAgentHome(() => { /* noop */ });
+			ok(fs.existsSync(path.join(fresh, 'agent.md')), 'the migration copied agent.md into ~/.agents');
+			ok(fs.existsSync(path.join(previous, 'agent.md')),
+				'the legacy agent.md is left behind as a real file (only data dirs become links)');
+
+			// After the migration only the owning home supplies the global file.
+			const globals = existingGlobals('/work/project');
+			eq(globals.join(','), path.join(fresh, 'agent.md'),
+				'the stale ~/.agent/agent.md is not loaded a second time');
+			eq(globals.length, 1, 'exactly one global agent.md is loaded');
+
+			// End to end: the rule set must not be injected twice.
+			const loader = new SkillsLoader();
+			loader.loadAgentMdFiles(agentInstructionFiles('/work/project'));
+			eq(loader.rules.length, 1, 'one global instruction rule, not two');
+			const section = loader.buildPreloadRulesPromptSection();
+			eq(section.split('# 全局规则').length - 1, 1, 'the global rule heading appears exactly once');
+			eq(section.split('旧的一份。').length - 1, 1,
+				'the instruction body is injected once, not twice');
+
+			// A project-level pair is a DIFFERENT contract: both load, in order, so
+			// the newer `.agents` file can override the previous `.agent` one.
+			const project = path.join(fakeHome, 'project');
+			fs.mkdirSync(path.join(project, '.agents'), { recursive: true });
+			fs.mkdirSync(path.join(project, '.agent'), { recursive: true });
+			fs.writeFileSync(path.join(project, '.agents', 'agent.md'), '# project new\n');
+			fs.writeFileSync(path.join(project, '.agent', 'agent.md'), '# project old\n');
+			const withProject = agentInstructionFiles(project);
+			ok(withProject.includes(path.join(project, '.agents', 'agent.md'))
+				&& withProject.includes(path.join(project, '.agent', 'agent.md')),
+				'both project-level agent.md files still load (the newer one overrides)');
+			eq(existingGlobals(project).length, 1,
+				'the project pair does not re-introduce a second global file');
+		});
+	} finally {
+		fs.rmSync(fakeHome, { recursive: true, force: true });
+	}
+}
+
 function testAgentMdRules(): void {
 	console.log('\n[3] Claude-style agent.md instructions');
 
@@ -468,6 +544,7 @@ function main(): void {
 	testHomeResolution();
 	testLegacyMigration();
 	testMigrationChain();
+	testAgentMdNotDuplicated();
 	testAgentMdRules();
 	testSkillDiscovery();
 	testModelsJsonProfiles();
