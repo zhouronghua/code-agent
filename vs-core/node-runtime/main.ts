@@ -67,6 +67,12 @@ import { configureStorage, storageNotice, storageSettings } from '../../src/vs/w
 import { ToolMockStore, installToolMock, resolveToolMockOptions } from '../../src/vs/workbench/contrib/agent/common/agentToolMock';
 import { ansiColorEnabled, displayPathFor, renderFileDiffAnsi, renderFileDiffPlain } from '../../src/vs/workbench/contrib/agent/common/agentDiff';
 import { decideRunningLine, refusalMessage } from '../../src/vs/workbench/contrib/agent/common/agentReplInput';
+import {
+	MultiLineCollector,
+	composeResultToHint,
+	MULTI_LINE_COMPOSE_TERMINATOR,
+	MULTI_LINE_PASTE_WINDOW_MS,
+} from '../../src/vs/workbench/contrib/agent/common/agentMultiLineInput';
 import { formatTodoList } from '../../src/vs/workbench/contrib/agent/common/tools/todoWrite';
 import { NodeFileService } from './nodeFileService';
 import { NodeSearchService } from './nodeSearchService';
@@ -108,10 +114,14 @@ const REPL_COMMAND_HELP = [
 	'/delete-task <id>        Delete a task log',
 	'/continue                Resume a run that hit the step limit',
 	'/btw <hint>              Steer the running task (or start one when idle)',
+	'/btw                     Multi-line hint: type lines, end with a line containing only "."',
 	'/btw cancel | /cancel    Abort the currently running tool',
 	'/parallel "a" "b"        Run tasks concurrently   (idle only)',
 	'/help                    Show this list',
 	'exit | quit | Ctrl+C     Save the session and leave',
+	'',
+	'Multi-line input:        paste a block (sent as ONE task), or end a line with \\',
+	'                         to continue on the next line',
 ];
 
 function log(color: string, prefix: string, msg: string) {
@@ -1640,11 +1650,66 @@ async function main() {
 	console.log(`${C.dim}Tasks:   /tasks, /task <id>, /delete-task <id>${C.reset}`);
 	console.log(`${C.dim}Tip: /btw <hint> works any time (even while running). Conflicting instructions (e.g. "基于最新版本重新执行") auto-cancel the running tool/plan and pivot; /btw cancel aborts the current tool${C.reset}`);
 	console.log(`${C.dim}Tip: control commands (/mode, /tasks, /sessions, /save, /help, exit) run IMMEDIATELY even while a task runs — no need to wait${C.reset}`);
-	console.log(`${C.dim}Tip: press Tab to auto-complete commands like /resume, /mode, /profile, /skill${C.reset}\n`);
+	console.log(`${C.dim}Tip: press Tab to auto-complete commands like /resume, /mode, /profile, /skill${C.reset}`);
+	console.log(`${C.dim}Tip: multi-line input — paste a block (sent as ONE task), or end a line with \\ to continue; bare /btw opens a multi-line hint block ended by "."${C.reset}\n`);
 
 	let agentIsRunning = false;
 	const bufferedLines: string[] = [];
 	let processingLock = false;
+
+	/**
+	 * Multi-line input collector.
+	 *
+	 * `readline` emits one `line` event per newline, so every input used to be one
+	 * PHYSICAL line: pasting a 20-line prompt ran 20 tasks, and a `/btw` hint
+	 * stopped at its first line. The collector decides when a logical input is
+	 * complete — see agentMultiLineInput.ts for the three rules (paste burst /
+	 * trailing backslash / `/btw` compose block).
+	 */
+	const multiLine = new MultiLineCollector({ isTTY: !!process.stdin.isTTY });
+	let pasteTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const cancelPasteRelease = () => {
+		if (pasteTimer !== undefined) {
+			clearTimeout(pasteTimer);
+			pasteTimer = undefined;
+		}
+	};
+
+	/**
+	 * Release a held line once the paste window closes.
+	 *
+	 * A pasted block arrives in one stdin write, so all of its lines land inside
+	 * the same event-loop turn; holding a completed line for a few milliseconds
+	 * therefore collects exactly the pasted lines and nothing else.
+	 *
+	 * While a multi-line block is open the same timer only refreshes the prompt,
+	 * which is what keeps a 20-line paste from printing 20 prompts.
+	 */
+	const armPasteRelease = () => {
+		cancelPasteRelease();
+		pasteTimer = setTimeout(() => {
+			pasteTimer = undefined;
+			if (multiLine.isComposing || multiLine.isAwaitingContinuation) {
+				displayPrompt();
+				return;
+			}
+			const ready = multiLine.drain();
+			if (ready !== undefined) void dispatchInput(ready);
+		}, MULTI_LINE_PASTE_WINDOW_MS);
+	};
+
+	/** Render a possibly multi-line snippet on one line for log output. */
+	const oneLine = (text: string, max = 100): string => {
+		const flat = text.replace(/\s*\r?\n\s*/g, ' \u23ce ').trim();
+		return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+	};
+
+	/** Open a `/btw` multi-line hint block and explain how to close it. */
+	const beginBtwCompose = () => {
+		multiLine.beginCompose('btw');
+		log(C.magenta, 'BTW', `Multi-line hint — type one or more lines, then a line containing only "${MULTI_LINE_COMPOSE_TERMINATOR}" to send (Ctrl+C cancels)`);
+	};
 
 	/**
 	 * The mode shown in the prompt.
@@ -1662,6 +1727,18 @@ async function main() {
 	};
 
 	const displayPrompt = () => {
+		// A `/btw` block is open: show a distinct prompt so the user can see that
+		// lines are being collected into one multi-line hint rather than queued.
+		if (multiLine.isComposing) {
+			const collected = multiLine.pendingLineCount;
+			process.stdout.write(`${C.bold}${C.magenta}btw${collected > 0 ? `[${collected}]` : ''}> ${C.reset}`);
+			return;
+		}
+		// A trailing backslash promised a continuation line.
+		if (multiLine.isAwaitingContinuation) {
+			process.stdout.write(`${C.dim}...> ${C.reset}`);
+			return;
+		}
 		if (agentIsRunning) {
 			process.stdout.write(`${C.bold}${C.yellow}[running - /btw to intervene]${C.reset} `);
 		} else {
@@ -2084,13 +2161,20 @@ async function main() {
 		}
 
 		// ---- /btw when agent is idle: treat as a direct prompt and respond immediately ----
+		// A bare `/btw` opens a multi-line hint block. Without this it fell through
+		// to `return false` and the literal string "/btw" was sent to the model as a
+		// task prompt.
+		if (trimmed === '/btw') {
+			beginBtwCompose();
+			return true;
+		}
 		if (trimmed.startsWith('/btw ')) {
 			const hint = trimmed.slice(5).trim();
 			if (hint) {
 				if (hint === 'cancel' || hint === 'abort') {
 					log(C.yellow, 'BTW', 'No agent currently running. Use /btw cancel while agent is running to abort a tool.');
 				} else {
-					log(C.magenta, 'BTW', `Direct prompt: "${hint.substring(0, 100)}${hint.length > 100 ? '...' : ''}"`);
+					log(C.magenta, 'BTW', `Direct prompt: "${oneLine(hint)}"`);
 					// Run through the serialized wrapper so lines typed while this
 					// prompt runs are still routed (and buffered) correctly.
 					await runAgentTask(hint);
@@ -2148,16 +2232,20 @@ async function main() {
 		// long build/poll.
 		const outcome = await agentLoop.injectBtwHint(hint);
 		if (outcome.kind === 'superseded') {
-			log(C.magenta, 'BTW', `Task superseded — ${outcome.toolCancelled ? 'aborted the running tool and ' : ''}pivoting to: "${hint.substring(0, 80)}${hint.length > 80 ? '...' : ''}"`);
+			log(C.magenta, 'BTW', `Task superseded — ${outcome.toolCancelled ? 'aborted the running tool and ' : ''}pivoting to: "${oneLine(hint, 80)}"`);
 			if (outcome.reason) log(C.dim, 'BTW', `reason: ${outcome.reason}`);
 		} else if (outcome.kind === 'cancelled') {
 			log(C.magenta, 'BTW', 'Cancelling current tool execution...');
 		} else {
-			log(C.magenta, 'BTW', `Hint injected: "${hint.substring(0, 100)}${hint.length > 100 ? '...' : ''}"`);
+			log(C.magenta, 'BTW', `Hint injected: "${oneLine(hint)}"`);
 		}
 	};
 
-	rl.on('line', async (input) => {
+	/**
+	 * Dispatch one COMPLETE logical input (a typed line, a whole pasted block, or a
+	 * finished `/btw` multi-line hint).
+	 */
+	const dispatchInput = async (input: string): Promise<void> => {
 		const trimmed = input.trim();
 
 		// ---- Agent is running: /btw steers it, safe control commands run NOW,
@@ -2167,7 +2255,13 @@ async function main() {
 
 			switch (decision.route) {
 				case 'btw':
-					await handleBtw(trimmed.slice(4).trim());
+					if (trimmed.slice(4).trim()) {
+						await handleBtw(trimmed.slice(4).trim());
+					} else {
+						// Bare `/btw` while running: open the multi-line hint block
+						// instead of logging a usage error.
+						beginBtwCompose();
+					}
 					break;
 				case 'immediate':
 					// Runs concurrently with the agent on purpose: these commands only
@@ -2190,7 +2284,7 @@ async function main() {
 				default:
 					if (trimmed) {
 						bufferedLines.push(trimmed);
-						log(C.dim, 'QUEUED', `"${trimmed.substring(0, 60)}${trimmed.length > 60 ? '...' : ''}" — will process after current task`);
+						log(C.dim, 'QUEUED', `"${oneLine(trimmed, 60)}" — will process after current task`);
 					}
 					break;
 			}
@@ -2241,10 +2335,56 @@ async function main() {
 			processingLock = false;
 			displayPrompt();
 		}
+	};
+
+	/**
+	 * One physical line from readline.
+	 *
+	 * The collector decides whether this completed a logical input. A pasted block
+	 * is released by the debounce timer, a `/btw` block by its `.` terminator.
+	 */
+	rl.on('line', (raw: string) => {
+		const wasComposing = multiLine.isComposing;
+		const ready = multiLine.push(raw);
+
+		if (ready === undefined) {
+			// Nothing to dispatch yet: keep collecting. The timer either releases a
+			// completed burst or refreshes the prompt of an open multi-line block.
+			armPasteRelease();
+			return;
+		}
+
+		cancelPasteRelease();
+
+		if (wasComposing) {
+			// A `/btw` block closed. Re-enter through the normal dispatcher as a
+			// `/btw <multi-line hint>` line so the running/idle routing is unchanged.
+			const hint = composeResultToHint(ready);
+			if (!hint) {
+				log(C.yellow, 'BTW', 'Empty hint — nothing was sent.');
+				displayPrompt();
+				return;
+			}
+			void dispatchInput(`/btw ${hint}`);
+			return;
+		}
+
+		void dispatchInput(ready);
 	});
 
-	// Handle Ctrl+C gracefully — same as "exit": save session and quit
+	// Handle Ctrl+C gracefully — same as "exit": save session and quit.
+	// Exception: while a multi-line block is being collected, Ctrl+C aborts just
+	// that block (exiting would throw away a half-typed hint for no reason).
 	rl.on('SIGINT', () => {
+		if (multiLine.isComposing || multiLine.isAwaitingContinuation) {
+			const discarded = multiLine.abortCompose();
+			cancelPasteRelease();
+			log(C.yellow, 'REPL', discarded > 0
+				? `multi-line input cancelled (${discarded} line(s) discarded)`
+				: 'multi-line input cancelled');
+			displayPrompt();
+			return;
+		}
 		void gracefulExit();
 	});
 
