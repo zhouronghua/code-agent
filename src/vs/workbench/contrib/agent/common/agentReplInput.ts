@@ -79,6 +79,8 @@ const IMMEDIATE_COMMANDS: ReadonlyMap<string, string> = new Map([
 	['/help', 'prints the command list'],
 	['/save', 'snapshots the conversation so far'],
 	['/btw', 'injects a hint or cancels the current tool'],
+	['/btw-undo', 'removes previously injected /btw hints from the context'],
+	['/unbtw', 'removes previously injected /btw hints from the context'],
 	['/cancel', 'cancels the current tool (alias for /btw cancel)'],
 ]);
 

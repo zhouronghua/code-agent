@@ -115,6 +115,7 @@ const REPL_COMMAND_HELP = [
 	'/continue                Resume a run that hit the step limit',
 	'/btw <hint>              Steer the running task (or start one when idle)',
 	'/btw                     Multi-line hint: type lines, end with a line containing only "."',
+	'/btw-undo [all]          Remove wrong /btw hints from the context (alias: /unbtw)',
 	'/btw cancel | /cancel    Abort the currently running tool',
 	'/parallel "a" "b"        Run tasks concurrently   (idle only)',
 	'/help                    Show this list',
@@ -2156,6 +2157,42 @@ async function main() {
 				taskLogManager.saveTaskLog(taskLog);
 			} catch (err: any) {
 				log(C.red, 'ERROR', err.message);
+			}
+			return true;
+		}
+
+		// ---- /btw-undo: take back hints that are still steering the context ----
+		// A wrong `/btw` hint is otherwise permanent: it is replayed in every
+		// request, and a supersede also replaced the pinned task anchor.
+		if (trimmed === '/btw-undo' || trimmed === '/unbtw'
+			|| trimmed.startsWith('/btw-undo ') || trimmed.startsWith('/unbtw ')) {
+			const all = /\ball\b/.test(trimmed);
+			const result = agentLoop.undoBtwHints({ all });
+			const total = result.removed + result.droppedPending;
+			if (total === 0 && result.vanished === 0) {
+				log(C.yellow, 'BTW', 'No /btw hints are present in the current context — nothing to remove.');
+				return true;
+			}
+			if (result.removed > 0) {
+				log(C.magenta, 'BTW', `Removed ${result.removed} injected hint(s) from the context:`);
+				for (const preview of result.previews.slice(0, 5)) {
+					console.log(`${C.dim}    - "${oneLine(preview, 90)}"${C.reset}`);
+				}
+			}
+			if (result.droppedPending > 0) {
+				log(C.magenta, 'BTW', `Dropped ${result.droppedPending} hint(s) that had not reached the model yet.`);
+			}
+			if (result.vanished > 0) {
+				log(C.yellow, 'BTW', `${result.vanished} hint(s) were already compacted into a summary and cannot be removed individually.`);
+			}
+			if (result.restoredTask !== undefined) {
+				log(C.green, 'BTW', `Task restored to: "${oneLine(result.restoredTask, 90)}"`);
+			}
+			if (result.withdrawalInjected) {
+				log(C.dim, 'BTW', 'Told the running agent to disregard the withdrawn hint(s).');
+			}
+			if (total === 0 && result.vanished > 0) {
+				log(C.yellow, 'BTW', 'Nothing could be removed from the live context.');
 			}
 			return true;
 		}

@@ -50,6 +50,17 @@ import {
 	IBtwOutcome,
 	IPendingBtwHint,
 } from './agentBtw';
+import {
+	BTW_EXTRA_FIRST,
+	BTW_EXTRA_SEPARATOR,
+	IBtwRecord,
+	IBtwUndoResult,
+	isBtwInjectionContent,
+	removeBtwSegments,
+	renderBtwWithdrawal,
+	selectUndoRecords,
+	toPendingHint,
+} from './agentBtwUndo';
 
 // Tool-result retention budgets live in `agentResultRetention.ts`
 // (RETENTION_DEFAULTS: 8000 chars total, 4000 head, 2000 tail). A head-only cut
@@ -342,6 +353,12 @@ export class AgentLoop {
 
 	/** Pending /btw hints injected during agent execution — consumed each loop iteration. */
 	private _pendingBtwHints: IPendingBtwHint[] = [];
+	/**
+	 * Every `/btw` hint still present in the current context, so `/btw-undo` can
+	 * retract a mistaken one. Hints that were delivered carry their message id;
+	 * hints still queued carry nothing yet (they are dropped from the queue).
+	 */
+	private _btwLedger: IBtwRecord[] = [];
 
 	/**
 	 * Set when an in-flight /btw instruction supersedes the running task. The
@@ -719,13 +736,15 @@ export class AgentLoop {
 	 * Append an additional instruction/hint to the extra system prompt.
 	 * Used by in-flight /btw hints so they persist into subsequent run() calls.
 	 * Multiple hints accumulate; each hint is separated clearly.
+	 *
+	 * The segment shapes live in agentBtwUndo.ts so `/btw-undo` can strip exactly
+	 * what was added here.
 	 */
 	appendExtraSystemPrompt(hint: string): void {
-		const separator = '\n\n---\n## User Intervention (via /btw)\n';
 		if (this._extraSystemPrompt) {
-			this._extraSystemPrompt += separator + hint.trim();
+			this._extraSystemPrompt += BTW_EXTRA_SEPARATOR + hint.trim();
 		} else {
-			this._extraSystemPrompt = '\n## User Intervention (via /btw)\n' + hint.trim();
+			this._extraSystemPrompt = BTW_EXTRA_FIRST + hint.trim();
 		}
 	}
 
@@ -827,12 +846,139 @@ export class AgentLoop {
 		return this._queueHint(trimmed, false);
 	}
 
+	/**
+	 * Retract `/btw` hints that are still influencing the current context.
+	 *
+	 * A hint typed by mistake is otherwise permanent: it is replayed in every
+	 * subsequent request and, for a supersede, it also replaced the pinned task
+	 * anchor. This undoes all of that:
+	 *
+	 *  1. a hint still waiting in the queue is dropped (it never reached the model),
+	 *  2. a delivered hint's User message is removed from the conversation,
+	 *  3. its segment is stripped from `extraSystemPrompt`,
+	 *  4. for a supersede, the replaced task description/anchor is restored.
+	 *
+	 * When a run is in flight, a short retraction note is appended so the model
+	 * stops following an instruction it has already seen. The note does not quote
+	 * the withdrawn text — quoting it would re-inject the very thing being removed.
+	 *
+	 * @param options.all - true to retract every live hint, false for just the newest.
+	 */
+	undoBtwHints(options: { all?: boolean } = {}): IBtwUndoResult {
+		const all = !!options.all;
+		const result: IBtwUndoResult = {
+			removed: 0,
+			droppedPending: 0,
+			vanished: 0,
+			previews: [],
+			withdrawalInjected: false,
+		};
+
+		let targets = selectUndoRecords(this._btwLedger, all);
+
+		// Fallback: a session restored from disk (or a history repaired after a
+		// crash) has the injected messages but no ledger. Fall back to the marker
+		// so the feature still works after `--resume`.
+		if (targets.length === 0) {
+			const injected = this._context.messages.filter(
+				m => m.role === MessageRole.User && isBtwInjectionContent(m.content),
+			);
+			if (injected.length === 0) return result;
+			const victims = all ? injected : [injected[injected.length - 1]];
+			for (const msg of victims) {
+				this._context.removeMessageById(msg.id);
+				result.removed++;
+				result.previews.push(msg.content.split('\n')[0]);
+			}
+			this._announceBtwWithdrawal(result);
+			return result;
+		}
+
+		// Newest first: `/btw-undo` is an "undo the last thing" operation, and
+		// replaying the supersede snapshots in that order lands on the oldest task.
+		targets = targets.slice().reverse();
+		const removedTexts: string[] = [];
+
+		for (const record of targets) {
+			record.undone = true;
+			result.previews.push(record.text);
+			removedTexts.push(record.text);
+
+			// 1. Never delivered — just drop it from the queue.
+			const pendingIndex = this._pendingBtwHints.findIndex(h => h.recordId === record.id);
+			if (pendingIndex >= 0) {
+				this._pendingBtwHints.splice(pendingIndex, 1);
+				result.droppedPending++;
+				continue;
+			}
+
+			// 2. Remove the injected message.
+			if (record.messageId && this._context.removeMessageById(record.messageId)) {
+				result.removed++;
+			} else if (this._context.removeMessages(
+				m => m.role === MessageRole.User && isBtwInjectionContent(m.content) && m.content.includes(record.text),
+			) > 0) {
+				// The id was lost (compaction / restore): remove by content instead.
+				result.removed++;
+			} else {
+				// Already compacted into a summary — it cannot be surgically removed.
+				result.vanished++;
+			}
+
+			// 3. Put back what a supersede replaced.
+			if (record.supersede && record.previousTask) {
+				this._taskDescription = record.previousTask.description;
+				if (record.previousTask.anchor) {
+					this._context.setTaskAnchor(record.previousTask.anchor);
+				} else {
+					this._context.clearTaskAnchor();
+				}
+				this._supersedeRequested = false;
+				result.restoredTask = record.previousTask.description;
+			}
+		}
+
+		// 4. Keep the live prompt clean for the next run.
+		this._extraSystemPrompt = removeBtwSegments(this._extraSystemPrompt, removedTexts);
+
+		this._announceBtwWithdrawal(result);
+		return result;
+	}
+
+	/** Tell a RUNNING agent that hints were retracted (no-op when idle). */
+	private _announceBtwWithdrawal(result: IBtwUndoResult): void {
+		const count = result.removed;
+		if (count === 0 || !this._isRunning) return;
+		const note = createMessage(MessageRole.User, renderBtwWithdrawal(count));
+		this._context.addMessage(note);
+		this._onDidReceiveMessage.fire(note);
+		result.withdrawalInjected = true;
+	}
+
 	/** Queue an additive hint (persisted into extraSystemPrompt, as before). */
 	private _queueHint(text: string, supersede: boolean): IBtwOutcome {
-		this._pendingBtwHints.push({ text, supersede });
+		const record = this._recordBtwHint(text, supersede);
+		this._pendingBtwHints.push(toPendingHint(record));
 		// Also append to extraSystemPrompt so the hint persists across runs
 		this.appendExtraSystemPrompt(text);
 		return { kind: supersede ? 'superseded' : 'hint' };
+	}
+
+	/**
+	 * Remember an injected hint so `/btw-undo` can take it back.
+	 *
+	 * The ledger is the only place that knows "this User message came from /btw",
+	 * which is what makes a retraction precise instead of a text guess.
+	 */
+	private _recordBtwHint(text: string, supersede: boolean, reason?: string): IBtwRecord {
+		const record: IBtwRecord = {
+			id: `btw-${this._btwLedger.length + 1}-${Date.now()}`,
+			text,
+			supersede,
+			reason,
+		};
+		this._btwLedger.push(record);
+		return record;
 	}
 
 	/**
@@ -845,7 +991,15 @@ export class AgentLoop {
 	private _supersede(text: string, reason: string): IBtwOutcome {
 		const toolCancelled = this.cancelCurrentTool();
 		this._supersedeRequested = true;
-		this._pendingBtwHints.push({ text, supersede: true, reason });
+		const record = this._recordBtwHint(text, true, reason);
+		// Capture what the supersede is about to replace. A retraction has to put
+		// the task description/anchor back, or the pinned anchor keeps pointing at
+		// the withdrawn instruction and compaction keeps summarising towards it.
+		record.previousTask = {
+			description: this._taskDescription,
+			anchor: this._context.taskAnchorContent,
+		};
+		this._pendingBtwHints.push(toPendingHint(record));
 		this.appendExtraSystemPrompt(text);
 		console.log(`[BTW] Task superseded (${reason})${toolCancelled ? ' — in-flight tool aborted' : ''}`);
 		return { kind: 'superseded', toolCancelled, reason };
@@ -901,6 +1055,14 @@ export class AgentLoop {
 	 * next task and silently supersede it.
 	 */
 	private _resetPendingBtwState(): void {
+		// A queued-but-never-delivered hint is gone for good, so drop its ledger
+		// entry too — otherwise `/btw-undo` would report retracting something that
+		// is not in the context. Delivered hints stay retractable: their messages
+		// are still in the history.
+		const dropped = new Set(this._pendingBtwHints.map(h => h.recordId).filter(Boolean) as string[]);
+		if (dropped.size > 0) {
+			this._btwLedger = this._btwLedger.filter(r => !dropped.has(r.id));
+		}
 		this._pendingBtwHints = [];
 		this._supersedeRequested = false;
 	}
@@ -1422,6 +1584,12 @@ export class AgentLoop {
 					stepCount,
 				);
 				const btwMsg = createMessage(MessageRole.User, renderBtwInjection(hint));
+				// Remember which message this hint became, so `/btw-undo` can remove
+				// exactly that message instead of pattern-matching user text.
+				if (hint.recordId) {
+					const record = this._btwLedger.find(r => r.id === hint.recordId);
+					if (record) record.messageId = btwMsg.id;
+				}
 				if (hint.supersede) {
 					// Abandon the old plan and re-anchor on the new instruction, so
 					// compaction can no longer summarize the goal back to the old one.

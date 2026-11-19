@@ -233,6 +233,40 @@ export class AgentContext {
 	}
 
 	/**
+	 * Remove one message by id.
+	 *
+	 * Used by `/btw-undo`: a mistaken hint has to disappear from the history that
+	 * is replayed on every request, and ids are what prove we are removing the
+	 * exact message we injected rather than "some user message that looks alike".
+	 *
+	 * @returns true when a message was removed.
+	 */
+	removeMessageById(id: string): boolean {
+		const index = this._messages.findIndex(m => m.id === id);
+		if (index < 0) return false;
+		this._messages.splice(index, 1);
+		return true;
+	}
+
+	/**
+	 * Remove every message matched by `predicate`.
+	 *
+	 * Fallback for hints whose ids are unknown (a session restored from disk
+	 * carries whatever ids it was saved with).
+	 *
+	 * @returns how many messages were removed.
+	 */
+	removeMessages(predicate: (msg: IAgentMessage) => boolean): number {
+		const kept = this._messages.filter(m => !predicate(m));
+		const removed = this._messages.length - kept.length;
+		if (removed > 0) {
+			this._messages.length = 0;
+			this._messages.push(...kept);
+		}
+		return removed;
+	}
+
+	/**
 	 * Apply `sanitizeToolCallPairs` to the LIVE history and return the tool
 	 * results that had to be synthesized (empty when the history was already
 	 * valid).

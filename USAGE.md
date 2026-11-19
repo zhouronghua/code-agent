@@ -445,8 +445,41 @@ REPL 命令：
 - `/parallel "t1" "t2"` -- 并行执行任务
 - `/btw <hint>` -- agent 运行中插入提示；空闲时作为直接任务执行
 - `/btw` -- 进入多行提示块：逐行输入，最后单独输入一行 `.` 发送（Ctrl+C 取消）
+- `/btw-undo [all]` -- **撤回已注入的 /btw 提示**（别名 `/unbtw`）；默认撤最新一条，`all` 撤全部
 - `/btw cancel` -- 取消当前正在执行的工具调用（长构建 / poll 等）
 - `exit` / `quit` -- 退出
+
+#### 撤回错误的 `/btw` 提示（`/btw-undo`）
+
+`/btw` 提示会写入三个地方，写错后不会自动消失：
+
+1. 会话消息（渲染成一条 `[User intervention via /btw]: ...` 的 user 消息，**后续每个请求都会重放**）；
+2. `extraSystemPrompt`（跨 `run()` 保留）；
+3. 待注入队列（还没被 agent 消费的提示）。
+
+`/btw-undo` 会把这些一起撤掉：
+
+| 场景 | 处理 |
+|---|---|
+| 提示还在队列里（未送达模型） | 直接从队列移除，不进入上下文 |
+| 提示已进入会话 | 按消息 id 精确删除该条 user 消息 |
+| 提示还在 `extraSystemPrompt` | 剥掉对应片段，保留 skills 等其它内容 |
+| 提示是 **取代型**（supersede） | 额外把被替换的**任务描述与任务锚点**还原回去 |
+| 会话从磁盘恢复、没有记账 | 退回按 `[User intervention via /btw` 标记匹配删除 |
+
+如果 agent 正在运行，撤回时会额外注入一条**撤回声明**让模型立刻停止遵循该提示
+（声明不回引原文，避免把要删的内容又写回去）。
+
+```text
+[running - /btw to intervene] /btw-undo
+[NOW] /btw-undo — removes previously injected /btw hints from the context
+[BTW] Removed 1 injected hint(s) from the context:
+    - "注意 用 tab 缩进"
+[BTW] Told the running agent to disregard the withdrawn hint(s).
+```
+
+> 已被上下文压缩（compaction）汇总进摘要的提示无法逐条摘除，此时会明确提示
+> "already compacted into a summary"，不会假装删除成功。
 
 #### 多行输入
 

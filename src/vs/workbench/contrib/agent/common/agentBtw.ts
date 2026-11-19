@@ -106,6 +106,11 @@ export interface IPendingBtwHint {
 	readonly supersede: boolean;
 	/** Why it was treated as a supersede (shown to the user / task log). */
 	readonly reason?: string;
+	/**
+	 * Ledger id of the originating hint, so `/btw-undo` can find and retract it
+	 * even before it has been rendered into the conversation.
+	 */
+	readonly recordId?: string;
 }
 
 /** Result of handling one in-flight `/btw` instruction. */
