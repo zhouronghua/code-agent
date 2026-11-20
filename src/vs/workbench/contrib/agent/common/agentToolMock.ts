@@ -323,8 +323,16 @@ export class ToolMockStore {
 
 /** A tool that answers from the mock store instead of touching the workspace. */
 export class MockedAgentTool extends AgentTool {
+	/**
+	 * Forwarded, not inherited: the registry stores this wrapper, and
+	 * `ToolRegistry.get()` resolves a tool's declared names off that entry
+	 * (`run_terminal` ← `terminal`/`terminal_command`). Dropping them here would
+	 * silently disable that resolution for every record/replay run.
+	 */
+	declare readonly aliases: readonly string[];
 	constructor(private readonly _inner: AgentTool, private readonly _store: ToolMockStore) {
 		super();
+		this.aliases = _inner.aliases;
 	}
 
 	get name(): string { return this._inner.name; }

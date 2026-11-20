@@ -9,6 +9,23 @@ export abstract class AgentTool {
 	abstract readonly description: string;
 	abstract readonly parameters: Record<string, unknown>;
 
+	/**
+	 * Other names this same tool answers to.
+	 *
+	 * Models are not consistent about what they call a tool: the shell tool is
+	 * registered as `run_terminal`, but the task logs show the model asking for
+	 * `terminal` or `terminal_command` instead (17 of the 18 `unknown-tool`
+	 * signals in the 14-day window, e.g. task_1794965765738_uxmtaw step 314).
+	 * Those calls carry this tool's own schema (`{"command": ...}`), so the
+	 * intent is not guessed — it is the same tool under a familiar name. A
+	 * declared name resolves in `ToolRegistry.get()` without being emitted as a
+	 * second schema, so the prompt (and its token cost) is unchanged.
+	 *
+	 * Empty by default: a tool that does not declare foreign names resolves
+	 * exactly as before.
+	 */
+	readonly aliases: readonly string[] = [];
+
 	abstract execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<IToolResult>;
 
 	/**
@@ -84,7 +101,17 @@ export class ToolRegistry {
 		const tool = this._tools.get(name);
 		if (tool) { return tool; }
 		const targetName = this._aliases.get(name);
-		if (targetName) { return this._tools.get(targetName); }
+		if (targetName) {
+			const aliased = this._tools.get(targetName);
+			if (aliased) { return aliased; }
+		}
+		// Then the names each tool declares for itself (see AgentTool.aliases).
+		// Only `get()` honours them: `has()` stays truthful about what is
+		// actually registered, so an MCP server that really exposes a tool named
+		// `terminal` still registers and wins by direct lookup above.
+		for (const candidate of this._tools.values()) {
+			if (candidate.aliases.includes(name)) { return candidate; }
+		}
 		return undefined;
 	}
 

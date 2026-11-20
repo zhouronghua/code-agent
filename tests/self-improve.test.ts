@@ -41,6 +41,7 @@ import { AgentLoop } from 'vs/workbench/contrib/agent/common/agent';
 import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
 import { ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
+import { MockedAgentTool } from 'vs/workbench/contrib/agent/common/agentToolMock';
 import { PollTool, pollBudgetMs } from 'vs/workbench/contrib/agent/common/tools/poll';
 import { RunTerminalTool } from 'vs/workbench/contrib/agent/common/tools/runTerminal';
 import { ITerminalInstance, ITerminalService } from 'vs/workbench/contrib/terminal/browser/terminal';
@@ -836,6 +837,84 @@ async function testSafetyFilter(): Promise<void> {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// [10] the names a model uses for "run a shell command"
+// ---------------------------------------------------------------------------
+
+/**
+ * Drives one tool call under `toolName`, then answers — enough to see whether
+ * the loop dispatches the call or records it as an invented tool.
+ */
+class DriftedToolProvider implements ILLMProvider {
+	readonly name = 'scripted';
+	private _turn = 0;
+	constructor(private readonly _toolName: string) { }
+	async complete(): Promise<IAgentMessage> {
+		this._turn++;
+		if (this._turn === 1) {
+			return createMessage(MessageRole.Assistant, 'running the command', {
+				toolCalls: [{ id: 'c1', name: this._toolName, arguments: { command: 'echo hi' } }],
+			});
+		}
+		return createMessage(MessageRole.Assistant, 'done');
+	}
+	async *stream(): AsyncIterableIterator<string> { yield ''; }
+	countTokens(): number { return 1; }
+	supportsStreaming(): boolean { return false; }
+}
+
+/**
+ * The `unknown-tool` signal is the one repeated signature in the 14-day task
+ * logs that is still live after every other fix: 17 of its 18 occurrences are
+ * the model naming the shell tool `terminal` (12, e.g. task_1794965765738_uxmtaw
+ * step 314) or `terminal_command` (5, e.g. task_1794989696237_7hiqsb step 74)
+ * while the registered tool is `run_terminal`. Each one costs a failed tool
+ * call, a wasted step and a full re-request, and the arguments it brings are
+ * already `run_terminal`'s schema (`{"command": ...}`) — nothing is guessed.
+ */
+async function testToolNameDrift(): Promise<void> {
+	console.log('\n[10] the model\'s own name for the shell tool resolves to run_terminal');
+
+	const driftedNames = ['terminal', 'terminal_command'];
+
+	const registry = new ToolRegistry();
+	registry.register(new RunTerminalTool(new RecordingTerminalService(), '/tmp'));
+	for (const drifted of driftedNames) {
+		eq(registry.get(drifted)?.name, 'run_terminal', `"${drifted}" resolves to the tool that runs a command`);
+	}
+	eq(registry.get('no_such_tool'), undefined, 'a genuinely invented name still misses');
+	ok(!registry.listNames().includes('terminal'),
+		'the resolution does not add a second schema under the foreign name');
+
+	// The mock/decorate layer swaps the registry entry for a wrapper, so the
+	// declared names have to survive it or resolution dies in every replay run.
+	const wrapped = new MockedAgentTool(new RunTerminalTool(new RecordingTerminalService(), '/tmp'), {} as never);
+	ok(wrapped.aliases.includes('terminal') && wrapped.aliases.includes('terminal_command'),
+		'the tool-mock wrapper keeps the declared names');
+
+	const config: IAgentConfig = {
+		provider: 'openai', model: 'm', apiKey: 'k', apiBase: 'http://127.0.0.1:9/v1',
+		maxSteps: 10, maxContextTokens: 100000, maxOutputTokens: 1000,
+		temperature: 0, stepTimeout: 5000, taskTimeout: 60000,
+	};
+	for (const drifted of driftedNames) {
+		const svc = new RecordingTerminalService();
+		const loopRegistry = new ToolRegistry();
+		loopRegistry.register(new RunTerminalTool(svc, '/tmp'));
+		const agent = new AgentLoop(config, new DriftedToolProvider(drifted), loopRegistry,
+			new AgentModeManager(), new AgentCheckpointManager({} as never), '/tmp');
+		await agent.run('run a command');
+		const log = agent.exportTaskLog('completed');
+		agent.dispose();
+
+		const exec = log.steps.flatMap(s => s.toolExecutions).find(e => e.toolName === drifted);
+		ok(!!exec && exec.success, `the loop executes "${drifted}" instead of rejecting it (error=${exec?.error ?? 'none'})`);
+		eq(svc.sent.length, 1, `the command really reached a shell when named "${drifted}"`);
+		ok(!(log.issueSignals ?? []).some(s => s.kind === 'unknown-tool'),
+			`"${drifted}" is no longer recorded as an unknown tool`);
+	}
+}
+
 async function main(): Promise<void> {
 	console.log(`self-evolution tests — node ${process.version}`);
 	testConfig();
@@ -848,6 +927,7 @@ async function main(): Promise<void> {
 	testPromptSection();
 	await testPollBudget();
 	await testSafetyFilter();
+	await testToolNameDrift();
 
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);

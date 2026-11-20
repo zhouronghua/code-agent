@@ -10,6 +10,11 @@ import { AgentTool } from '../agentTools';
 export class RunTerminalTool extends AgentTool {
 	readonly name = 'run_terminal';
 	readonly description = 'Execute a shell command in the integrated terminal and return its output. Use for running builds, tests, git commands, etc.';
+	/**
+	 * What the model actually calls this tool. Exactly the two names the task
+	 * logs contain — not a speculative list of every shell-ish name.
+	 */
+	readonly aliases = ['terminal', 'terminal_command'];
 	readonly parameters = {
 		type: 'object',
 		properties: {
