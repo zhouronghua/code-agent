@@ -61,6 +61,11 @@ import {
 	selectUndoRecords,
 	toPendingHint,
 } from './agentBtwUndo';
+import {
+	MAX_TOTAL_VERIFICATION_ROUNDS,
+	ProgressTracker,
+	stagnationMessage,
+} from './agentProgressGuard';
 
 // Tool-result retention budgets live in `agentResultRetention.ts`
 // (RETENTION_DEFAULTS: 8000 chars total, 4000 head, 2000 tail). A head-only cut
@@ -1548,6 +1553,22 @@ export class AgentLoop {
 		let stepCount = 0;
 		let consecutiveToolOnlySteps = 0;
 		let verificationRounds = 0;
+		/**
+		 * Verification rounds for the WHOLE run, never reset by a tool call.
+		 *
+		 * `verificationRounds` above is the per-conclusion budget and is reset
+		 * whenever the agent takes an action. That reset is what let a model
+		 * ping-pong "answer → verify → re-run the same check → answer" for 2109
+		 * rounds (8.28 h) in one task: every re-run looked like fresh progress.
+		 * This counter is the ceiling that cannot be reset.
+		 */
+		let totalVerificationRounds = 0;
+		/**
+		 * Detects "same action, same result" repetition. A step that only repeats
+		 * an identical call is not progress, so it must not refresh the
+		 * verification budget either.
+		 */
+		const progress = new ProgressTracker();
 		// Corrective rounds used after a degenerate reasoning loop produced no answer.
 		let reasoningCorrectionRounds = 0;
 		// Whether any tool has actually been executed this run. Used to keep the
@@ -1851,9 +1872,16 @@ export class AgentLoop {
 				// An empty answer is never accepted — it always gets a retry.
 				const hasAnswer = !!response.content.trim();
 				const shouldVerify = !hasAnswer || !(skipSelfVerification && hasExecutedTool);
-				if (shouldVerify && verificationRounds < MAX_VERIFICATION_ROUNDS) {
+				// The per-conclusion budget is only refreshed by a step that did
+				// something NEW. Re-running an identical check (same call, same
+				// result) must not buy another verification round, or the run
+				// ping-pongs forever — see agentProgressGuard.ts.
+				const budgetExhausted = verificationRounds >= MAX_VERIFICATION_ROUNDS;
+				const hardCapReached = totalVerificationRounds >= MAX_TOTAL_VERIFICATION_ROUNDS;
+				if (shouldVerify && !budgetExhausted && !hardCapReached) {
 					verificationRounds++;
-					this._noteSignal('verification-round', `round ${verificationRounds}/${MAX_VERIFICATION_ROUNDS}`, stepCount);
+					totalVerificationRounds++;
+					this._noteSignal('verification-round', `round ${verificationRounds}/${MAX_VERIFICATION_ROUNDS} (run total ${totalVerificationRounds}/${MAX_TOTAL_VERIFICATION_ROUNDS})`, stepCount);
 					const verifyMsg = createMessage(MessageRole.User,
 						`[System verification round ${verificationRounds}/${MAX_VERIFICATION_ROUNDS}]\n` +
 						`Before concluding, please verify: (1) Have you run tests or build to confirm correctness? ` +
@@ -1868,7 +1896,10 @@ export class AgentLoop {
 					stepCount++;
 					continue;
 				}
-				// Max verification rounds reached — accept conclusion.
+				// Verification budget exhausted — accept the conclusion.
+				if (hardCapReached) {
+					this._noteSignal('verification-cap', `run total ${totalVerificationRounds} rounds reached`, stepCount);
+				}
 				this._contextHistoryForContinue = [...this._context.messages];
 				consecutiveToolOnlySteps = 0;
 				verificationRounds = 0;
@@ -1876,8 +1907,12 @@ export class AgentLoop {
 				break;
 			}
 
-			// Agent is taking action — reset verification counter
-			verificationRounds = 0;
+			// Agent is taking action. Refresh the per-conclusion verification budget
+			// ONLY when this step did something new: an identical repeat of the
+			// previous call is not progress and must not re-arm the budget.
+			if (progress.madeProgress) {
+				verificationRounds = 0;
+			}
 
 			// Track whether this step produced any analysis.
 			// Reasoning models (thinking mode) put their analysis in reasoningContent
@@ -1966,6 +2001,23 @@ export class AgentLoop {
 				const resultMsg = createToolResultMessage(truncatedResult);
 				this._context.addMessage(resultMsg);
 				this._onDidReceiveMessage.fire(resultMsg);
+
+				// ---- Stagnation guard ----
+				// "Same action, same result" means nothing was learned. Repeating it
+				// is pure waste: the logs show one command re-run 451x, 308x and 98x
+				// in single tasks. `consecutiveToolOnlySteps` never caught these
+				// because the model DID emit text between the repeats.
+				const verdict = progress.record(toolCall.name, toolCall.arguments, execRecord.result);
+				if (verdict.stagnant) {
+					this._noteSignal('stagnation', `${toolCall.name} x${verdict.streak} with identical result`, stepCount);
+					const stuckMsg = createMessage(MessageRole.Assistant, stagnationMessage(verdict.streak, toolCall.name));
+					this._context.addMessage(stuckMsg);
+					this._onDidReceiveMessage.fire(stuckMsg);
+					this._contextHistoryForContinue = [...this._context.messages];
+					this._stepRecords.push(stepRecord);
+					stepCount++;
+					return;
+				}
 			}
 
 			this._stepRecords.push(stepRecord);

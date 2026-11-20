@@ -247,6 +247,8 @@ export interface IIssueSignal {
 		| 'context-overflow'       // history had to be compacted and the call retried
 		| 'model-fallback'         // the primary model timed out and the 保底 model took over
 		| 'verification-round'     // a self-verification round had to be injected
+		| 'verification-cap'       // the run-wide verification ceiling was reached
+		| 'stagnation'             // the same action kept returning an identical result
 		| 'unknown-tool';          // the model called a tool that does not exist
 	readonly detail?: string;
 	readonly stepIndex?: number;
