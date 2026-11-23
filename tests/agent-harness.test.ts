@@ -32,7 +32,7 @@ import { AgentContext } from 'vs/workbench/contrib/agent/common/agentContext';
 import { AgentLoop } from 'vs/workbench/contrib/agent/common/agent';
 import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
-import { ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
+import { AgentTool, ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
 
 let passed = 0;
 let failed = 0;
@@ -498,6 +498,97 @@ async function testAgentLoopPinsTheTask(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// 10. self-verification budget for a run that did no work
+// ---------------------------------------------------------------------------
+
+/** Runs one registered tool on the first turn, then only answers. */
+class OneToolThenAnswerProvider implements ILLMProvider {
+	readonly name = 'one-tool-then-answer';
+	calls = 0;
+
+	async complete(): Promise<IAgentMessage> {
+		this.calls++;
+		if (this.calls === 1) {
+			return createMessage(MessageRole.Assistant, 'running the check', {
+				toolCalls: [{ id: 'c1', name: 'echo_tool', arguments: { command: 'x' } }],
+			});
+		}
+		return createMessage(MessageRole.Assistant, 'done — the check already passed');
+	}
+
+	async *stream(): AsyncIterableIterator<string> { yield ''; }
+	countTokens(text: string): number { return Math.ceil((text || '').length / 4); }
+	supportsStreaming(): boolean { return false; }
+}
+
+const echoRegistry = (): ToolRegistry => {
+	const tool = new (class extends AgentTool {
+		readonly name = 'echo_tool';
+		readonly description = 'echoes';
+		readonly parameters = { type: 'object', properties: { command: { type: 'string' } } };
+		async execute() { return { toolCallId: '', success: true, output: 'ok' }; }
+	})();
+	const registry = new ToolRegistry();
+	registry.register(tool);
+	return registry;
+};
+
+/**
+ * A run that executed NO tool has nothing for the verification checklist to
+ * check: it asks about tests/build, warnings, subtasks and async tasks, and
+ * those are all "not applicable" when no command ever ran.
+ *
+ * The 14-day task logs (196 runs) hold exactly 20 such runs — the benchmark's
+ * "reply with exactly: PONG" and math questions, plus the mock-model harness
+ * tasks. Every single one took 3 steps and recorded 2 verification rounds for
+ * a one-line answer that never changed, and NONE of the 40 nudges was ever
+ * followed by a tool call (round 2 is only reachable when round 1 produced no
+ * progress, so it asks the identical question of an unchanged run).
+ *
+ * One round stays: that is the documented safety net for a model that
+ * declared "done" without doing anything. The repeat does not.
+ */
+async function testNoWorkRunIsVerifiedOnce(): Promise<void> {
+	console.log('\n[10] a run that executed no tool is verified once, not twice');
+
+	const agent = new AgentLoop(
+		makeConfig('no-work-model'),
+		new DoneProvider(),
+		new ToolRegistry(),
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	await agent.run('reply with exactly: PONG');
+	const log = agent.exportTaskLog('completed');
+	const rounds = (log.issueSignals ?? []).filter(s => s.kind === 'verification-round');
+	const answers = log.steps.filter(s => (s.toolExecutions ?? []).length === 0).length;
+	agent.dispose();
+
+	eq(answers, 2, 'the loop records the answer twice (first answer + its one verification round)');
+	eq(rounds.length, 1, `exactly one verification round is injected (got ${rounds.length}: ${rounds.map(r => r.detail).join(', ')})`);
+	ok(/round 1\/1/.test(rounds[0]?.detail ?? ''),
+		`the round reports the budget it actually has left (got "${rounds[0]?.detail}")`);
+
+	// The safety net still runs, and work that DID happen keeps both rounds.
+	const workAgent = new AgentLoop(
+		makeConfig('worked-model'),
+		new OneToolThenAnswerProvider(),
+		echoRegistry(),
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	await workAgent.run('refactor the widget and verify it');
+	const workLog = workAgent.exportTaskLog('completed');
+	const workRounds = (workLog.issueSignals ?? []).filter(s => s.kind === 'verification-round');
+	workAgent.dispose();
+
+	eq(workRounds.length, 2,
+		`a run that executed a tool keeps its 2-round budget (got ${workRounds.map(r => r.detail).join(', ')})`);
+}
+
+// ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
 	console.log('agent-harness (meta-harness borrowings) tests');
@@ -512,6 +603,7 @@ async function main(): Promise<void> {
 	await testCompactionIsAHandoffThatKeepsTheGoal();
 	await testTruncationFallbackKeepsTheGoal();
 	await testAgentLoopPinsTheTask();
+	await testNoWorkRunIsVerifiedOnce();
 
 	console.log(`\n${passed} passed, ${failed} failed`);
 	if (failed > 0) {

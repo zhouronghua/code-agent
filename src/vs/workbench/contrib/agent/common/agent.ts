@@ -83,6 +83,26 @@ const MAX_CONSECUTIVE_TOOL_ONLY_STEPS = 100;
 // accept the conclusion to prevent infinite verify-loops.
 const MAX_VERIFICATION_ROUNDS = 2;
 
+/**
+ * Verification budget for a run that has executed NO tool at all.
+ *
+ * The verification prompt asks about work — tests/build, warnings, subtasks,
+ * async tasks still running — so a run that never called a tool has nothing it
+ * can check. ONE round is kept: that is the documented safety net for a model
+ * that declared "done" without doing anything. The second round is provably
+ * redundant: it is only reachable when the first one produced no progress (no
+ * new tool call), so it asks the identical question of an unchanged run.
+ *
+ * The 14-day task logs back both halves: the 20 runs with zero tool executions
+ * (the benchmark's "reply with exactly: PONG", a math riddle, and the
+ * mock-model harness tasks) each spent 3 steps and 2 verification rounds to
+ * emit the same one-line answer three times, and NONE of those 40 nudges was
+ * followed by a tool call. Runs that did execute a tool keep both rounds —
+ * there the second nudge is what produces the new action (332 of 357 round-2
+ * signals in that population were followed by a tool call).
+ */
+const MAX_NO_TOOL_VERIFICATION_ROUNDS = 1;
+
 // ---- 保底 (fallback) model supervision ----
 // After switching to the fallback model because the primary/scenario model timed
 // out, a background probe keeps checking whether the primary model is reachable
@@ -1876,14 +1896,23 @@ export class AgentLoop {
 				// something NEW. Re-running an identical check (same call, same
 				// result) must not buy another verification round, or the run
 				// ping-pongs forever — see agentProgressGuard.ts.
-				const budgetExhausted = verificationRounds >= MAX_VERIFICATION_ROUNDS;
+				//
+				// A run that executed no tool at all gets ONE round (see
+				// MAX_NO_TOOL_VERIFICATION_ROUNDS): there is no work to verify, and
+				// the second round can only repeat the first one's question. An
+				// empty answer keeps the full budget — that is a missing answer,
+				// not a no-work run.
+				const verificationBudget = (hasAnswer && !hasExecutedTool)
+					? MAX_NO_TOOL_VERIFICATION_ROUNDS
+					: MAX_VERIFICATION_ROUNDS;
+				const budgetExhausted = verificationRounds >= verificationBudget;
 				const hardCapReached = totalVerificationRounds >= MAX_TOTAL_VERIFICATION_ROUNDS;
 				if (shouldVerify && !budgetExhausted && !hardCapReached) {
 					verificationRounds++;
 					totalVerificationRounds++;
-					this._noteSignal('verification-round', `round ${verificationRounds}/${MAX_VERIFICATION_ROUNDS} (run total ${totalVerificationRounds}/${MAX_TOTAL_VERIFICATION_ROUNDS})`, stepCount);
+					this._noteSignal('verification-round', `round ${verificationRounds}/${verificationBudget} (run total ${totalVerificationRounds}/${MAX_TOTAL_VERIFICATION_ROUNDS})`, stepCount);
 					const verifyMsg = createMessage(MessageRole.User,
-						`[System verification round ${verificationRounds}/${MAX_VERIFICATION_ROUNDS}]\n` +
+						`[System verification round ${verificationRounds}/${verificationBudget}]\n` +
 						`Before concluding, please verify: (1) Have you run tests or build to confirm correctness? ` +
 						`(2) Are there any errors or warnings? (3) Is every subtask fully completed? ` +
 						`(4) If you triggered any async task (CI, pipeline, deploy, container), have you used the poll tool to verify it completed? ` +
