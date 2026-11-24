@@ -479,6 +479,105 @@ function testSkillDiscovery(): void {
 }
 
 /**
+ * Skill auto-matching must not fire on a fragment of an unrelated word.
+ *
+ * Regression guard for the prompt bloat measured on the benchmark suite: the
+ * "partial match" bonus compared description words to task words with a raw
+ * `includes()`, so a 2-3 letter Latin fragment matched inside any longer token
+ * (`to` in `todo_files`, `or`/`to` in `directory_structure`, `in` in
+ * `ts_line_count`, `on` in `config.yaml`, `deb` in `debug`). Every one of those
+ * scored > 0, so up to 5 unrelated skills had their FULL body injected as
+ * "mandatory guidance" — 295,853 chars across the suite's five tasks, ~10-18 KB
+ * per task, and `avgPromptTokens` is a measured benchmark metric.
+ *
+ * A real match still has to work: an exact description word, a trigger keyword,
+ * the skill name, a CJK substring (Chinese has no word boundaries), and a
+ * plural form (`dashboards` ↔ `dashboard`).
+ */
+function testSkillAutoMatchWordBoundary(): void {
+	console.log('\n[5] skill auto-matching ignores fragments of unrelated words');
+
+	const dir = tmpDir('automatch');
+	const skillsDir = path.join(dir, 'skills');
+	const writeSkill = (name: string, description: string, body: string, triggers: string[] = []): void => {
+		const skillDir = path.join(skillsDir, name);
+		fs.mkdirSync(skillDir, { recursive: true });
+		const triggerBlock = triggers.length > 0
+			? `trigger:\n${triggers.map(t => `  - ${t}`).join('\n')}\n`
+			: '';
+		fs.writeFileSync(path.join(skillDir, 'SKILL.md'),
+			`---\nname: ${name}\ndescription: ${description}\n${triggerBlock}---\n\n# ${name}\n\n${body}\n`);
+	};
+
+	// Descriptions that only share a FRAGMENT with the benchmark tasks below.
+	writeSkill('jfrog-upload', 'Uploads files to the Enflame JFrog Artifactory using curl.', 'JFROG BODY');
+	writeSkill('fireworks-tech-graph', 'Create technical diagrams such as flowcharts and timelines.', 'GRAPH BODY');
+	writeSkill('compiler-support-upgrade', 'Discovers current GCC/Clang host support in a named repository.', 'COMPILER BODY');
+	writeSkill('jira-bug-lifecycle', 'Advance a Jira Bug through its lifecycle.', 'JIRA BODY');
+	// A skill that genuinely matches the "list the directory" task.
+	writeSkill('ttcu-gcu-objdump', '列出 fatbin 里的 device target 并反汇编。', 'OBJDUMP BODY');
+	// A skill that genuinely matches by trigger keyword.
+	writeSkill('commit', 'Generate a commit message and push.', 'COMMIT BODY', ['commit', '提交']);
+	// A skill that genuinely matches by plural form.
+	writeSkill('frontend-dev', 'Builds dashboards and landing pages.', 'FRONTEND BODY');
+
+	const loader = new SkillsLoader();
+	loader.loadSkillsFromDirs([skillsDir]);
+	eq(loader.skills.length, 7, 'all seven fixture skills load');
+
+	// The exact benchmark task that used to pull in four unrelated skills.
+	const todoTask = "读取 README.md 的内容，然后在项目根目录搜索包含 'TODO' 关键字的文件，"
+		+ '把找到的文件名列表写入 todo_files.txt（每行一个文件名）。不要执行其他多余操作。';
+	const todoMatched = loader.getAutoMatchedSkills(todoTask);
+	ok(!todoMatched.has('jfrog-upload'),
+		`"files" must not match inside "todo_files" (got ${JSON.stringify([...todoMatched])})`);
+	ok(!todoMatched.has('fireworks-tech-graph'),
+		`"to"/"do" must not match inside "todo_files" (got ${JSON.stringify([...todoMatched])})`);
+	ok(!todoMatched.has('compiler-support-upgrade'),
+		`"to" must not match inside "todo_files" (got ${JSON.stringify([...todoMatched])})`);
+
+	// Same defect, other benchmark tasks.
+	const dirTask = '列出 src 目录的完整结构（包含子目录），把输出结果写入 directory_structure.txt。不要执行其他多余操作。';
+	const dirMatched = loader.getAutoMatchedSkills(dirTask);
+	ok(!dirMatched.has('fireworks-tech-graph'),
+		`"or"/"to" must not match inside "directory_structure" (got ${JSON.stringify([...dirMatched])})`);
+	ok(!dirMatched.has('compiler-support-upgrade'),
+		`"or"/"to" must not match inside "directory_structure" (got ${JSON.stringify([...dirMatched])})`);
+	ok(dirMatched.has('ttcu-gcu-objdump'),
+		'a genuine CJK description match ("列出") still activates the skill');
+
+	const wcTask = '执行命令统计 src 目录下所有 .ts 文件的总行数（用 wc -l），把输出写入 ts_line_count.txt。不要执行其他多余操作。';
+	const wcMatched = loader.getAutoMatchedSkills(wcTask);
+	ok(!wcMatched.has('compiler-support-upgrade'),
+		`"in" must not match inside "ts_line_count" (got ${JSON.stringify([...wcMatched])})`);
+	ok(!wcMatched.has('jfrog-upload'),
+		`"in" must not match inside "ts_line_count" (got ${JSON.stringify([...wcMatched])})`);
+
+	const configTask = "读取 config.yaml 文件，将其中的 'debug: false' 修改为 'debug: true'，不要修改其他任何内容。不要执行其他多余操作。";
+	const configMatched = loader.getAutoMatchedSkills(configTask);
+	ok(!configMatched.has('jira-bug-lifecycle'),
+		`"bug" must not match inside "debug" (got ${JSON.stringify([...configMatched])})`);
+	ok(!configMatched.has('jfrog-upload'),
+		`"deb" must not match inside "debug" (got ${JSON.stringify([...configMatched])})`);
+
+	// Real matches must survive the stricter comparison.
+	ok(loader.getAutoMatchedSkills('按规范提交代码并推送到 gerrit').has('commit'),
+		'a trigger keyword still activates its skill');
+	ok(loader.getAutoMatchedSkills('build a dashboard for the team').has('frontend-dev'),
+		'a plural form ("dashboards" ↔ "dashboard") still matches');
+	ok(loader.getAutoMatchedSkills('列出 fatbin 里的 device target').has('ttcu-gcu-objdump'),
+		'a CJK description word still matches by substring');
+
+	// End to end: the unrelated bodies must not reach the prompt at all.
+	const section = loader.buildSkillsPromptSection(todoMatched);
+	ok(!section.includes('JFROG BODY'), 'an unrelated skill body is not injected');
+	ok(!section.includes('GRAPH BODY'), 'a fragment-matched diagram skill body is not injected');
+	ok(!section.includes('COMPILER BODY'), 'a fragment-matched compiler skill body is not injected');
+
+	fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/**
  * models.json → profile mapping.
  *
  * Regression guard for the Claude entries that failed with
@@ -547,6 +646,7 @@ function main(): void {
 	testAgentMdNotDuplicated();
 	testAgentMdRules();
 	testSkillDiscovery();
+	testSkillAutoMatchWordBoundary();
 	testModelsJsonProfiles();
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);

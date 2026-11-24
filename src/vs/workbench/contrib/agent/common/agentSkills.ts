@@ -29,6 +29,9 @@ export interface IRule {
 	readonly alwaysApply: boolean;
 }
 
+/** Any CJK ideograph — such text has no word boundaries to match on. */
+const CJK_WORD = /[\u3400-\u9fff\uf900-\ufaff]/;
+
 function parseFrontmatter(text: string): { meta: Record<string, string>; body: string } {
 	const meta: Record<string, string> = {};
 	let body = text;
@@ -88,6 +91,32 @@ function parseFrontmatter(text: string): { meta: Record<string, string>; body: s
 	}
 
 	return { meta, body };
+}
+
+/**
+ * Does a description word partially match a task word?
+ *
+ * The comparison mode is decided by the DESCRIPTION word. A CJK description
+ * word has no word boundaries, so a substring match is the only meaningful
+ * comparison there ("提交" must match inside "提交代码"). A Latin description
+ * word is compared on a word boundary — `_` counts as a word character, so
+ * `files` does not match inside the identifier `todo_files` — tolerating a
+ * plural suffix on either side ("dashboards" ↔ "dashboard"). A raw substring
+ * test made every 2-3 letter fragment match inside an unrelated token.
+ */
+function isPartialWordMatch(descWord: string, taskWord: string): boolean {
+	if (CJK_WORD.test(descWord)) {
+		return taskWord.includes(descWord) || descWord.includes(taskWord);
+	}
+	for (const [shorter, longer] of [[descWord, taskWord], [taskWord, descWord]]) {
+		const pattern = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(shorter)}(?:s|es)?(?![A-Za-z0-9_])`);
+		if (pattern.test(longer)) return true;
+	}
+	return false;
+}
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 export class SkillsLoader {
@@ -291,11 +320,21 @@ export class SkillsLoader {
 				for (const w of descWords) {
 					if (taskWords.has(w)) score += 2;
 				}
-				// Bonus for partial matches (e.g. "提交" in description, "提交代码" in task)
+				// Bonus for partial matches (e.g. "提交" in description, "提交代码" in task).
+				//
+				// A Latin word must match on a WORD BOUNDARY, not as a fragment of a
+				// longer token: `to` inside `todo_files`, `or`/`to` inside
+				// `directory_structure`, `in` inside `ts_line_count`, `on` inside
+				// `config.yaml`, `deb` inside `debug`. Those fragments scored > 0, so
+				// up to 5 unrelated skills had their FULL body injected as "mandatory
+				// guidance" — 295,853 chars across the benchmark suite's five tasks
+				// (~10-18 KB per task), and prompt tokens are a measured metric.
+				// CJK keeps substring matching: Chinese has no word boundaries, so
+				// "提交" must still match inside "提交代码".
 				for (const dw of descWords) {
 					if (dw.length >= 2) {
 						for (const tw of taskWords) {
-							if (tw.length >= 2 && (tw.includes(dw) || dw.includes(tw))) {
+							if (tw.length >= 2 && isPartialWordMatch(dw, tw)) {
 								score += 1;
 								break; // one bonus per desc word
 							}
