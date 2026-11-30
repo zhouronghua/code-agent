@@ -101,6 +101,32 @@ function shouldRetry(statusCode: number): boolean {
 	return RETRYABLE_STATUS_CODES.has(statusCode);
 }
 
+/**
+ * Is this HTTP 403 the gateway's *intermittent* upstream-auth failure?
+ *
+ * Measured on api.enflame.cn (2026-11-30) for the Claude/Bedrock routes: the
+ * identical request with the identical key alternates between 200 and
+ *
+ *   403 {"error":{"message":"InvokeModel: operation error Bedrock Runtime:
+ *        InvokeModel, https response error StatusCode: 403, ... api error
+ *        UnrecognizedClientException: The security token included in the
+ *        request is invalid.","type":"aws_invoke_error"}}
+ *
+ * 3-4 out of every 10 sequential probes failed this way and the very next
+ * probe succeeded, so it is a rotating/expiring upstream credential on the
+ * gateway side, not a property of our key or request. A 403 is normally fatal
+ * (bad key, no permission), so the retry is gated on the upstream-auth
+ * signature rather than on the status code alone — a plain `invalid api key`
+ * 403 must still fail immediately.
+ */
+export function isTransientUpstreamAuthError(status: number, errorText: string): boolean {
+	if (status !== 403) return false;
+	const lower = errorText.toLowerCase();
+	return lower.includes('aws_invoke_error')
+		|| lower.includes('unrecognizedclientexception')
+		|| lower.includes('invokemodel: operation error bedrock runtime');
+}
+
 interface OpenAIChatMessage {
 	role: string;
 	content: string | null;
@@ -395,6 +421,22 @@ export class OpenAIProvider implements ILLMProvider {
 					if (this._isDeepSeekRecoverableError(response.status, errorText, attempt)) {
 						const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
 						console.warn(`[LLM Retry] Transient API error ${response.status} (attempt ${attempt + 1}/${MAX_RETRIES})`);
+						lastError = new Error(`OpenAI API error ${response.status}: ${errorText}`);
+						await sleepWithProgress(delay, 'Retry backoff');
+						continue;
+					}
+
+					// The gateway's Bedrock upstream intermittently rejects its own
+					// credential (403 aws_invoke_error) and the next attempt succeeds —
+					// measured 3-4 failures per 10 sequential probes on api.enflame.cn.
+					// Retrying is the only client-side remedy; without it a single bad
+					// roll kills the whole task (3 tasks died this way on 11-30).
+					if (isTransientUpstreamAuthError(response.status, errorText) && attempt < MAX_RETRIES) {
+						const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
+						console.warn(
+							`[LLM Retry] Upstream auth 403 (attempt ${attempt + 1}/${MAX_RETRIES}) — `
+							+ `the gateway's Bedrock credential is intermittent, resending`
+						);
 						lastError = new Error(`OpenAI API error ${response.status}: ${errorText}`);
 						await sleepWithProgress(delay, 'Retry backoff');
 						continue;
@@ -697,6 +739,19 @@ export class OpenAIProvider implements ILLMProvider {
 					if (this._isDeepSeekRecoverableError(response.status, errorText, attempt)) {
 						const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
 						console.warn(`[LLM Retry] Transient API error ${response.status} (attempt ${attempt + 1}/${MAX_RETRIES})`);
+						lastError = new Error(`OpenAI API error ${response.status}: ${errorText}`);
+						await sleepWithProgress(delay, 'Retry backoff');
+						continue;
+					}
+
+					// Intermittent upstream-auth 403 (see isTransientUpstreamAuthError).
+					// Nothing was emitted yet, so resending is safe.
+					if (isTransientUpstreamAuthError(response.status, errorText) && attempt < MAX_RETRIES) {
+						const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
+						console.warn(
+							`[LLM Retry] Upstream auth 403 (attempt ${attempt + 1}/${MAX_RETRIES}) — `
+							+ `the gateway's Bedrock credential is intermittent, resending`
+						);
 						lastError = new Error(`OpenAI API error ${response.status}: ${errorText}`);
 						await sleepWithProgress(delay, 'Retry backoff');
 						continue;
