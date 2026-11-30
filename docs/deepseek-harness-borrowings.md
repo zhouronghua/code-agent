@@ -2,6 +2,10 @@
 
 调研对象：`~/work/code/deepseek-harness`（dsh 0.2.1-rc.5，HEAD `ce7073d512`，2026-10-30）。
 
+> 后续轮次见 `docs/upstream-sync-*.md`（每轮一条：`docs/upstream-sync-2026-11-30.md`
+> 移植了陈旚 todo 清单提醒、`INVALID_TOOL_ARGUMENTS`（含 codex 的流内限流分类）与
+> `process.exit()` 截断日志三项）。
+
 dsh 是一个插件化（cordis 依赖注入）的大型 agent 平台，`packages/` 下有 54 个包。它的
 **架构**不适合搬进 code-agent（cordis 容器、session projection、S2 存储、WebUI 插件生态），
 但它近期的改动里有几项是**纯本地、低风险、可单测**的机制，已移植如下。

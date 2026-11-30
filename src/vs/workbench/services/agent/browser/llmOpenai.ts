@@ -7,6 +7,18 @@
 
 import { ILLMProvider, LLMProviderFactory, ContextOverflowError, estimateTokenCount, TOKENS_PER_MESSAGE_OVERHEAD, IHealthCheckOptions } from './llmProvider';
 import {
+	INVALID_TOOL_ARGUMENTS_CODE,
+	InvalidToolArgumentsError,
+	isInvalidToolArgumentsError,
+	parseToolArguments,
+} from './toolArguments';
+import {
+	IStreamFailure,
+	StreamServiceError,
+	extractStreamError,
+	isStreamServiceError,
+} from './streamErrors';
+import {
 	IAgentConfig,
 	IAgentMessage,
 	IToolSchema,
@@ -407,11 +419,27 @@ export class OpenAIProvider implements ILLMProvider {
 				const choice = data.choices[0];
 				const msg = choice.message;
 
-				const toolCalls = msg.tool_calls?.map((tc: OpenAIChatMessage['tool_calls'] extends (infer T)[] | undefined ? T : never) => ({
-					id: tc.id,
-					name: tc.function.name,
-					arguments: JSON.parse(tc.function.arguments),
-				}));
+				// A response cut off by the completion budget (`finish_reason: "length"`)
+				// makes its last tool call incomplete BY CONSTRUCTION: its arguments are a
+				// prefix of JSON. That is not a model failure to retry — retrying truncates
+				// again — so a call that does not parse in a truncated response is dropped
+				// and the loop continues from what did arrive.
+				const truncatedResponse = choice.finish_reason === 'length';
+				const toolCalls: IAgentMessage['toolCalls'] = [];
+				for (const tc of msg.tool_calls ?? []) {
+					const parsed = parseToolArguments(tc.function.arguments);
+					if (!parsed.ok) {
+						if (truncatedResponse) {
+							console.warn(`[LLM] Dropping truncated tool call "${tc.function.name}" (finish_reason=length): ${parsed.reason}`);
+							continue;
+						}
+						// Completed but unusable: re-request and sample again. Thrown out of
+						// this try so the retry loop in `complete()` sees a typed failure
+						// instead of a raw SyntaxError mislabelled as a network error.
+						throw new InvalidToolArgumentsError(tc.function.name, parsed.reason);
+					}
+					toolCalls.push({ id: tc.id, name: tc.function.name, arguments: parsed.value });
+				}
 
 				// Normalize provider token usage (OpenAI-compatible format).
 				// DeepSeek/OpenAI report: usage.prompt_tokens / completion_tokens /
@@ -432,7 +460,11 @@ export class OpenAIProvider implements ILLMProvider {
 				return createMessage(
 					MessageRole.Assistant,
 					msg.content || '',
-					{ toolCalls, reasoningContent: msg.reasoning_content, usage },
+					{
+						toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+						reasoningContent: msg.reasoning_content,
+						usage,
+					},
 				);
 			} catch (error) {
 				const err = error as Error;
@@ -442,6 +474,15 @@ export class OpenAIProvider implements ILLMProvider {
 					clearTimeout(apiTimeout);
 					throw new Error(`OpenAI API request timed out after ${API_REQUEST_TIMEOUT_MS}ms`);
 				}
+				// A context overflow is NOT transient: re-sending the identical request
+				// cannot succeed, and the agent loop needs this error to compact. Left to
+				// the generic branch it burned 1+2+4s of backoff and was logged as a
+				// network error (caught by the stream-error test, which saw "Network
+				// error (attempt 1/3)" for a context-overflow event).
+				if (err instanceof ContextOverflowError) {
+					clearTimeout(apiTimeout);
+					throw error;
+				}
 
 				// Only retry on network errors (fetch failures), not API errors
 				if (err.message?.includes('OpenAI API error')) {
@@ -449,11 +490,15 @@ export class OpenAIProvider implements ILLMProvider {
 					throw error; // Re-throw API errors immediately
 				}
 
-				// Handle JSON parse errors in tool_arguments gracefully (retry)
-				if (err.message?.includes('JSON.parse') && attempt < MAX_RETRIES) {
+				// The model completed a tool call with unusable arguments. That is a
+				// model-output failure, not a transport one: the SAME request is worth
+				// re-sending because a new sample produces new arguments. Retried with
+				// its own label (the old branch matched on "JSON.parse", which V8 never
+				// puts in the message, so this case was being logged as a network error).
+				if (isInvalidToolArgumentsError(err) && attempt < MAX_RETRIES) {
 					const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
-					console.warn(`[LLM Retry] JSON parse error (attempt ${attempt + 1}/${MAX_RETRIES})`);
-					lastError = error as Error;
+					console.warn(`[LLM Retry] ${INVALID_TOOL_ARGUMENTS_CODE} (attempt ${attempt + 1}/${MAX_RETRIES}): ${err.message}`);
+					lastError = err;
 					await sleepWithProgress(delay, 'Retry backoff');
 					continue;
 				}
@@ -511,10 +556,24 @@ export class OpenAIProvider implements ILLMProvider {
 
 		let response: Response | undefined;
 		let lastError: Error | undefined;
+		/**
+		 * Whether any token has been handed to the caller.
+		 *
+		 * This is what decides whether a retry is even legal: re-issuing the request
+		 * after part of the answer was already yielded would append the whole answer
+		 * a second time (the agent joins the chunks), so a failure after the first
+		 * token must be reported instead of retried.
+		 */
+		let emittedAny = false;
 
 		const abortController = new AbortController();
 		const apiTimeout = setTimeout(() => abortController.abort(), API_REQUEST_TIMEOUT_MS);
 
+		// The timer must be cleared on EVERY exit path, including `[DONE]` and the
+		// consumer closing the generator early. A pending 5-minute timer keeps the
+		// node process alive long after the run finished (invisible while the CLI
+		// called process.exit(), fatal once it drains the event loop instead).
+		try {
 		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
 			try {
 				response = await fetch(`${this._apiBase}/chat/completions`, {
@@ -529,6 +588,14 @@ export class OpenAIProvider implements ILLMProvider {
 
 				if (!response.ok) {
 					const errorText = await response.text();
+
+					// Every branch below either RECOVERS (resend without the rejected
+					// param, then fall through to consuming this response), RETRIES
+					// (`continue`), or THROWS. `break recovered` is what says "a usable
+					// response is in hand" — a plain `break` used to leave the retry loop
+					// before the body was read, which made every recovery path return an
+					// empty answer ("Max retries exceeded" for the caller).
+					recovered: {
 
 					// Special handling for temperature validation error
 					if (response.status === 400 && this._isTemperatureError(errorText) && !this._skipTemperature) {
@@ -549,7 +616,7 @@ export class OpenAIProvider implements ILLMProvider {
 							const retryErrorText = await response.text();
 							throw new Error(`OpenAI API error ${response.status}: ${retryErrorText}`);
 						}
-						break;
+						break recovered;
 					}
 
 					// The endpoint does not implement the `thinking` param — drop it and
@@ -576,7 +643,7 @@ export class OpenAIProvider implements ILLMProvider {
 							const retryErrorText = await response.text();
 							throw new Error(`OpenAI API error ${response.status}: ${retryErrorText}`);
 						}
-						break;
+						break recovered;
 					}
 
 					// The gateway caps completion below what models.json advertises —
@@ -605,7 +672,7 @@ export class OpenAIProvider implements ILLMProvider {
 								const retryErrorText = await response.text();
 								throw new Error(`OpenAI API error ${response.status}: ${retryErrorText}`);
 							}
-							break;
+							break recovered;
 						}
 					}
 
@@ -646,14 +713,71 @@ export class OpenAIProvider implements ILLMProvider {
 
 					clearTimeout(apiTimeout);
 					throw new Error(`OpenAI API error ${response.status}: ${errorText}`);
+					}
 				}
 
-				break; // Success, exit retry loop
+				// ---- Consume the event stream INSIDE the retry loop ----
+				// A gateway can report a failure inside an HTTP 200 stream, which is only
+				// visible here; keeping the read inside the retry loop is what makes
+				// "retry a rate-limited stream" possible at all.
+				const reader = response.body!.getReader();
+				const decoder = new TextDecoder();
+				let buffer = '';
+				let streamError: IStreamFailure | undefined;
+
+				while (streamError === undefined) {
+					const { done, value } = await reader.read();
+					if (done) { break; }
+
+					buffer += decoder.decode(value, { stream: true });
+					const lines = buffer.split('\n');
+					buffer = lines.pop() || '';
+
+					for (const line of lines) {
+						const trimmed = line.trim();
+						if (!trimmed || !trimmed.startsWith('data: ')) { continue; }
+						const payload = trimmed.slice(6);
+						if (payload === '[DONE]') { return; }
+
+						let parsed: any;
+						try {
+							parsed = JSON.parse(payload);
+						} catch {
+							continue; // keepalive / partial chunk: nothing to decode
+						}
+						// `{"error": …}` with HTTP 200 is a real failure, not a chunk to
+						// skip: classify it instead of yielding nothing and letting the
+						// caller mistake a throttle for an empty answer.
+						streamError = extractStreamError(parsed);
+						if (streamError !== undefined) { break; }
+
+						const delta = parsed.choices?.[0]?.delta;
+						if (delta?.content) {
+							emittedAny = true;
+							yield delta.content;
+						}
+					}
+				}
+
+				if (streamError === undefined) { return; } // clean end of stream
+				if (streamError.contextOverflow) {
+					throw new ContextOverflowError(`Model context window exceeded: ${streamError.message}`);
+				}
+				throw new StreamServiceError(streamError);
 			} catch (error) {
 				const err = error as Error;
 				if (err.name === 'AbortError') {
 					clearTimeout(apiTimeout);
 					throw new Error(`OpenAI API request timed out after ${API_REQUEST_TIMEOUT_MS}ms`);
+				}
+				// A context overflow is NOT transient: re-sending the identical request
+				// cannot succeed, and the agent loop needs this error to compact. Left to
+				// the generic branch it burned 1+2+4s of backoff and was logged as a
+				// network error (caught by the stream-error test, which saw "Network
+				// error (attempt 1/3)" for a context-overflow event).
+				if (err instanceof ContextOverflowError) {
+					clearTimeout(apiTimeout);
+					throw error;
 				}
 				// Only retry on network errors (fetch failures), not API errors
 				if (err.message?.includes('OpenAI API error')) {
@@ -661,8 +785,26 @@ export class OpenAIProvider implements ILLMProvider {
 					throw error;
 				}
 
-				// Network/fetch errors - retry
-				if (attempt < MAX_RETRIES) {
+				// A server-reported failure inside the stream. Retried only while nothing
+				// was emitted, and honoring the server's own delay when it named one.
+				if (isStreamServiceError(err)) {
+					if (err.retryable && !emittedAny && attempt < MAX_RETRIES) {
+						const delay = err.retryAfterMs ?? INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
+						console.warn(
+							`[LLM Retry] Stream ${err.failure.code} (attempt ${attempt + 1}/${MAX_RETRIES}, `
+							+ `wait ${Math.round(delay)}ms): ${err.failure.message}`
+						);
+						lastError = err;
+						await sleepWithProgress(delay, 'Retry backoff');
+						continue;
+					}
+					clearTimeout(apiTimeout);
+					throw err;
+				}
+
+				// Network/fetch errors - retry, but never after the answer started:
+				// re-issuing the request would duplicate the tokens already delivered.
+				if (attempt < MAX_RETRIES && !emittedAny) {
 					const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempt);
 					console.warn(`[LLM Retry] Network error (attempt ${attempt + 1}/${MAX_RETRIES})`);
 					lastError = error as Error;
@@ -674,40 +816,9 @@ export class OpenAIProvider implements ILLMProvider {
 			}
 		}
 
-		clearTimeout(apiTimeout);
-
-		if (!response || !response.ok) {
-			throw lastError || new Error('Max retries exceeded');
-		}
-
-		const reader = response.body!.getReader();
-		const decoder = new TextDecoder();
-		let buffer = '';
-
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) { break; }
-
-			buffer += decoder.decode(value, { stream: true });
-			const lines = buffer.split('\n');
-			buffer = lines.pop() || '';
-
-			for (const line of lines) {
-				const trimmed = line.trim();
-				if (!trimmed || !trimmed.startsWith('data: ')) { continue; }
-				const payload = trimmed.slice(6);
-				if (payload === '[DONE]') { return; }
-
-				try {
-					const parsed = JSON.parse(payload);
-					const delta = parsed.choices?.[0]?.delta;
-					if (delta?.content) {
-						yield delta.content;
-					}
-				} catch {
-					// skip malformed chunks
-				}
-			}
+		throw lastError || new Error('Max retries exceeded');
+		} finally {
+			clearTimeout(apiTimeout);
 		}
 	}
 

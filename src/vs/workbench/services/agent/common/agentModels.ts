@@ -172,6 +172,16 @@ export interface IAgentConfig {
 	topK?: number;
 	stepTimeout: number;
 	taskTimeout: number;
+	/**
+	 * Completed steps allowed between `todo_write` calls before the agent is
+	 * reminded to reconcile an open checklist (0/undefined = feature off).
+	 *
+	 * Ported from deepseek-harness: the checklist is otherwise a write-only
+	 * channel, so a plan stated once goes silently stale for the rest of the run.
+	 */
+	todoReminderInterval?: number;
+	/** Cap on one rendered reminder (chars), so a huge list cannot flood a request. */
+	todoReminderMaxChars?: number;
 }
 
 /**

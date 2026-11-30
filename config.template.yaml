@@ -64,6 +64,15 @@ agent:
                         # for reproducible benchmark runs.
   step_timeout: 120000    # 2 min (reasoning models need more time for tool execution)
   task_timeout: 600000     # 10 min
+  # Stale todo-list reminder. `todo_write` is otherwise a write-only channel: the
+  # model states a plan once and the checklist silently rots, so the progress line
+  # in the terminal keeps claiming a step is "in progress" long after it finished.
+  # After this many completed steps without a `todo_write`, ONE advisory
+  # <system-reminder> quoting the open list is appended to the next request
+  # (request-only: it never enters the conversation history). 0 disables it.
+  # Default: 10. Ported from deepseek-harness `tool-todo` (stale-list reminder).
+  # todo_reminder_interval: 10
+  # todo_reminder_max_chars: 4096   # cap on one rendered reminder
 
 # Skills directories (Cursor-compatible SKILL.md files)
 # The agent scans these directories for skill definitions.

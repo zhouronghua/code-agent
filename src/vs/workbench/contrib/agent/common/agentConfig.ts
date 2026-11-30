@@ -116,6 +116,8 @@ interface ConfigFile {
 		top_k?: number;
 		step_timeout?: number;
 		task_timeout?: number;
+		todo_reminder_interval?: number;
+		todo_reminder_max_chars?: number;
 	};
 	skills?: string[];
 	rules?: string[];
@@ -480,6 +482,11 @@ function profileToAgentConfig(profile: ConfigProfile, agent: ConfigFile['agent']
 		topK: profile.top_k ?? agent?.top_k ?? DEFAULT_AGENT_CONFIG.topK,
 		stepTimeout: agent?.step_timeout || DEFAULT_AGENT_CONFIG.stepTimeout,
 		taskTimeout: agent?.task_timeout || DEFAULT_AGENT_CONFIG.taskTimeout,
+		// Left undefined when config.yaml stays silent: AgentLoop then applies
+		// DEFAULT_TODO_REMINDER_CONFIG. The default lives in the reminder module so
+		// there is exactly one place to change it.
+		todoReminderInterval: agent?.todo_reminder_interval,
+		todoReminderMaxChars: agent?.todo_reminder_max_chars,
 	};
 }
 

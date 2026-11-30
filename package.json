@@ -1,6 +1,6 @@
 {
   "name": "@zhouronghua/code-agent",
-  "version": "0.3.67",
+  "version": "0.3.68",
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
   },
@@ -59,11 +59,14 @@
     "test:multiline": "esbuild tests/multi-line-input.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/multi-line-input.test.mjs --tsconfig=tsconfig.json && node build/multi-line-input.test.mjs",
     "test:retention": "esbuild tests/result-retention.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/result-retention.test.mjs --tsconfig=tsconfig.json && node build/result-retention.test.mjs",
     "test:todo": "esbuild tests/todo-list.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/todo-list.test.mjs --tsconfig=tsconfig.json && node build/todo-list.test.mjs",
+    "test:todo-reminder": "esbuild tests/todo-reminder.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/todo-reminder.test.mjs --tsconfig=tsconfig.json && node build/todo-reminder.test.mjs",
+    "test:tool-arguments": "esbuild tests/tool-arguments.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/tool-arguments.test.mjs --tsconfig=tsconfig.json && node build/tool-arguments.test.mjs",
+    "test:e2e-batch": "node tests/e2e-batch-exit.mjs",
     "test:session-cwd": "esbuild tests/session-cwd-resume.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/session-cwd-resume.test.mjs --tsconfig=tsconfig.json && node build/session-cwd-resume.test.mjs",
     "test:fallback-limits": "esbuild tests/fallback-limits.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/fallback-limits.test.mjs --tsconfig=tsconfig.json && node build/fallback-limits.test.mjs",
     "test:fallback-stuck": "esbuild tests/fallback-stuck.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/fallback-stuck.test.mjs --tsconfig=tsconfig.json && node build/fallback-stuck.test.mjs",
     "test:e2e-anthropic": "node tests/e2e-anthropic-cache.mjs",
-    "test": "npm run test:model-switch && npm run test:agent-home && npm run test:storage-mock && npm run test:tracing && npm run test:self-improve && npm run test:harness && npm run test:btw && npm run test:pairing && npm run test:memory-workspace && npm run test:diff && npm run test:repl && npm run test:multiline && npm run test:btw-undo && npm run test:progress-guard && npm run test:loop-regression && npm run test:retention && npm run test:todo && npm run test:session-cwd && npm run test:fallback-limits && npm run test:fallback-stuck",
+    "test": "npm run test:model-switch && npm run test:agent-home && npm run test:storage-mock && npm run test:tracing && npm run test:self-improve && npm run test:harness && npm run test:btw && npm run test:pairing && npm run test:memory-workspace && npm run test:diff && npm run test:repl && npm run test:multiline && npm run test:btw-undo && npm run test:progress-guard && npm run test:loop-regression && npm run test:retention && npm run test:todo && npm run test:todo-reminder && npm run test:tool-arguments && npm run test:session-cwd && npm run test:fallback-limits && npm run test:fallback-stuck && npm run test:e2e-batch",
     "clean": "rm -rf build",
     "pack": "npm run build:release && npm pack",
     "link": "npm run build && npm link",
@@ -76,6 +79,7 @@
     "docs/self-evolve.md",
     "docs/meta-harness-borrowings.md",
     "docs/deepseek-harness-borrowings.md",
+    "docs/upstream-sync-2026-11-30.md",
     "docs/resume-latest-session-in-cwd.md",
     "docs/fallback-stuck-and-api-errors.md",
     "USAGE.md"

@@ -139,10 +139,56 @@ function expandHomePath(p: string): string {
  * console, so cron runs leave a durable log even if the caller forgets to
  * redirect. Returns a teardown function.
  */
-function installBatchLog(file?: string): () => void {
-	if (!file) return () => { /* no-op */ };
+/**
+ * Leave the process with `code` WITHOUT truncating pending output.
+ *
+ * `process.exit(code)` terminates immediately: writes still queued for a pipe or a
+ * file stream are dropped (this is the "last line of the log is missing" class of
+ * bug, and it hits hardest in --batch, where a cron job greps that line). Setting
+ * `process.exitCode` and returning lets node finish the writes and exit on its own.
+ *
+ * A backstop timer still force-exits, because "drain naturally" must not become
+ * "hang forever": a stray timer, an unclosed MCP stdio child or a keep-alive socket
+ * would otherwise keep the event loop alive. The timer is unref'd, so it never
+ * delays a run that is already able to exit.
+ */
+function holdExit(code: number, backstopMs = EXIT_DRAIN_BACKSTOP_MS): void {
+	process.exitCode = code;
+	const backstop = setTimeout(() => process.exit(code), backstopMs);
+	backstop.unref?.();
+}
+
+/** How long a "drained" exit may take before it is forced. */
+const EXIT_DRAIN_BACKSTOP_MS = 2000;
+
+/**
+ * Grace period after `--batch-timeout` before the process is forced to exit 124.
+ *
+ * The timeout cancels the AGENT; it cannot interrupt a tool call that ignores
+ * cancellation (a child process that never exits). Sixty seconds is enough for a
+ * cooperative tool to unwind, and short enough that a cron job is not delayed by
+ * a stuck one.
+ */
+const BATCH_TIMEOUT_GRACE_MS = 60_000;
+
+/**
+ * Tee console output into `--batch-log`, and return a teardown that FLUSHES it.
+ *
+ * The teardown is async on purpose. `fs.createWriteStream` buffers, and the old
+ * `stream.end()` was fire-and-forget followed by `process.exit()`: any output
+ * written in the last burst — the run summary, the `[BATCH] SUCCESS|FAILED` line a
+ * parent job greps for, and all tool output after the final flush point — was lost.
+ * Reproduced with 200 trailing lines: 2 of 202 reached the file.
+ *
+ * Awaiting close() is what guarantees the log holds what stdout held.
+ */
+function installBatchLog(file?: string): () => Promise<void> {
+	if (!file) return async () => { /* no-op */ };
 	const outPath = expandHomePath(file);
 	const stream = fs.createWriteStream(outPath, { flags: 'a' });
+	// A broken log file must never take the run down: the log is an artifact, the
+	// run is the product.
+	stream.on('error', () => { /* ignore write errors */ });
 	const origOut = process.stdout.write.bind(process.stdout);
 	const origErr = process.stderr.write.bind(process.stderr);
 	(process.stdout as any).write = (chunk: any, enc?: any, cb?: any) => {
@@ -153,10 +199,12 @@ function installBatchLog(file?: string): () => void {
 		stream.write(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
 		return origErr(chunk, enc, cb);
 	};
-	return () => {
+	return async () => {
 		(process.stdout as any).write = origOut;
 		(process.stderr as any).write = origErr;
-		try { stream.end(); } catch { /* ignore */ }
+		await new Promise<void>(resolve => {
+			try { stream.end(() => resolve()); } catch { resolve(); }
+		});
 	};
 }
 
@@ -1171,16 +1219,18 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 	const releaseLock = opts.lockFile ? acquireLock(opts.lockFile) : undefined;
 	if (opts.lockFile && !releaseLock) {
 		console.log(`${C.yellow}[BATCH]${C.reset} lock "${opts.lockFile}" is held by another run — skipping (exit 0)`);
-		teardownLog();
-		process.exit(0);
+		await teardownLog();
+		process.exitCode = 0;
+		return;
 	}
 
 	const task = opts.tasks.join(' ').trim();
 	if (!task) {
 		console.error(`${C.red}[BATCH]${C.reset} no task provided; usage: code-agent --batch "task"`);
 		releaseLock?.();
-		teardownLog();
-		process.exit(2);
+		await teardownLog();
+		process.exitCode = 2;
+		return;
 	}
 
 	const modeLabel = opts.mode === AgentMode.Plan ? 'plan' : opts.mode === AgentMode.Ask ? 'ask' : 'agent';
@@ -1210,6 +1260,22 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 			timedOut = true;
 			console.log(`\n${C.red}[BATCH]${C.reset} batch-timeout of ${opts.batchTimeout}s reached — cancelling task`);
 			agentLoop.cancel();
+			// Cancelling the agent does NOT bound the process: a tool call in flight
+			// (a hung `npm test`, a `poll` on a stuck pipeline) holds a child process
+			// handle, and the run then never returns — the cron job sits there until
+			// whatever wraps it gives up. Observed on an upstream-sync round: after the
+			// batch timeout the agent was cancelled and a worktree `npm test` still kept
+			// the CLI alive past its budget.
+			// So the timeout gets a grace period, and then the process leaves with 124.
+			const backstop = setTimeout(async () => {
+				console.error(
+					`${C.red}[BATCH]${C.reset} task still running ${Math.round(BATCH_TIMEOUT_GRACE_MS / 1000)}s `
+					+ `after the batch timeout — exiting 124 (a tool call is blocking shutdown)`,
+				);
+				try { await teardownLog(); } catch { /* best effort */ }
+				process.exit(124);
+			}, BATCH_TIMEOUT_GRACE_MS);
+			backstop.unref?.();
 		}, opts.batchTimeout * 1000)
 		: undefined;
 
@@ -1267,9 +1333,12 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 
 	agentLoop.dispose();
 	releaseLock?.();
-	teardownLog();
 	await flushTracing();
-	process.exit(success ? 0 : timedOut ? 124 : 1);
+	// Flush the tee log before leaving: `process.exit()` here dropped the tail of
+	// the log (see installBatchLog). Setting the exit code and returning lets node
+	// drain stdout AND the log stream, and main() returns cleanly.
+	await teardownLog();
+	holdExit(success ? 0 : timedOut ? 124 : 1);
 }
 
 async function main() {
@@ -1844,10 +1913,13 @@ async function main() {
 		}
 		rl.close();
 		agentLoop.dispose();
-		// Flush any pending Langfuse spans before the hard exit below.
+		// Flush any pending Langfuse spans before exit.
 		await flushTracing();
-		// Ensure process exits cleanly (readline close may not be enough with active promises)
-		setTimeout(() => process.exit(0), 100);
+		// Exit through the event loop instead of `process.exit()`: with stdout piped
+		// (`code-agent … | tee`, a PTY wrapper, a parent job capturing output) queued
+		// writes are asynchronous, and a hard exit can drop the last lines. The
+		// backstop still forces the exit if something else holds the loop open.
+		holdExit(0);
 	};
 
 	/**
@@ -2489,4 +2561,9 @@ function setResolvedSkillDirs(dirs: string[]): void {
 	_resolvedSkillDirs = dirs && dirs.length > 0 ? dirs : [defaultSkillsDir()];
 }
 
-main().catch(err => { console.error('Fatal:', err); process.exit(1); });
+main().catch(err => {
+	console.error('Fatal:', err);
+	// Same reason as holdExit: report the failure, then let node flush stderr.
+	holdExit(1);
+});
+

@@ -38,6 +38,11 @@ import { AgentPlanner } from './agentPlanner';
 import { AgentCheckpointManager } from './agentCheckpoint';
 import { retainResult } from './agentResultRetention';
 import { ITodoItem, TodoList, TodoWriteTool } from './tools/todoWrite';
+import {
+	DEFAULT_TODO_REMINDER_CONFIG,
+	ITodoReminderConfig,
+	TodoReminderSchedule,
+} from './agentTodoReminder';
 import { getSystemPrompt } from './agentPrompts';
 import { IMemoryIntegration } from './agentMemory';
 import { IAgentTracing, IObservationHandle, ITaskMeta, NOOP_TRACING, currentUserName } from './agentTracing';
@@ -355,6 +360,26 @@ export class AgentLoop {
 	 */
 	private readonly _todoList = new TodoList();
 
+	/**
+	 * Decides when the open checklist has gone stale and must be re-stated to the
+	 * model. Kept beside (not inside) the list: the list is the truth, this is only
+	 * the "when to mention it again" schedule.
+	 */
+	private _todoReminder = new TodoReminderSchedule(DEFAULT_TODO_REMINDER_CONFIG);
+
+	/**
+	 * Configure the stale-checklist reminder.
+	 *
+	 * `intervalSteps <= 0` disables it, which is the only safe default for callers
+	 * that install their own `todo_write` semantics (tests, embedders).
+	 */
+	setTodoReminder(config: Partial<ITodoReminderConfig> & { intervalSteps: number }): void {
+		this._todoReminder = new TodoReminderSchedule({
+			intervalSteps: config.intervalSteps,
+			maxChars: config.maxChars ?? DEFAULT_TODO_REMINDER_CONFIG.maxChars,
+		});
+	}
+
 	/** Register `todo_write` and give the loop the list it should report. */
 	registerTodoTool(registry: ToolRegistry = this._toolRegistry): void {
 		registry.register(new TodoWriteTool(this._todoList));
@@ -484,6 +509,11 @@ export class AgentLoop {
 		this._planner = new AgentPlanner(_llmProvider);
 		this._memory = memory?.enabled ? memory : undefined;
 		this._tracing = tracing ?? NOOP_TRACING;
+		// Configured interval wins; `0` (or a negative value) disables the reminder.
+		this._todoReminder = new TodoReminderSchedule({
+			intervalSteps: _config.todoReminderInterval ?? DEFAULT_TODO_REMINDER_CONFIG.intervalSteps,
+			maxChars: _config.todoReminderMaxChars ?? DEFAULT_TODO_REMINDER_CONFIG.maxChars,
+		});
 	}
 
 	/**
@@ -1276,6 +1306,9 @@ export class AgentLoop {
 			this._todoList.clear();
 			this._onDidUpdateTodos.fire(this._todoList.items);
 		}
+		// ...and so does the reminder schedule: a counter accumulated by the
+		// previous task must not fire a reminder for a list this task never wrote.
+		this._todoReminder.reset();
 
 		try {
 			// ---- Langfuse: one trace per user task ----
@@ -1691,6 +1724,11 @@ export class AgentLoop {
 			let llmRequestMeta = { messageCount: 0, estimatedTokens: 0 };
 			let overflowRetries = 0;
 			const MAX_OVERFLOW_RETRIES = 3;
+			// A stale open checklist is re-stated once per reminder interval. The text
+			// is computed OUTSIDE the overflow-retry loop so every retry of the same
+			// step carries it (a retry is the same step; dropping the reminder from it
+			// would make the nudge depend on how many 400s happened to occur).
+			const todoReminderText = this._todoReminder.pendingReminder();
 			this._llmRequestInFlight = true;
 			// The flag must be cleared on EVERY exit, not just success. It gates the
 			// recovery probe's switch-back ("a request is in flight, defer to the next
@@ -1700,6 +1738,16 @@ export class AgentLoop {
 			try {
 			for (;;) {
 				messages = this._context.getContextWindow();
+				// Request-only: the reminder is appended to what the model sees for
+				// this call and never enters the context window, so repeating it can
+				// not fill the history with reminders (the same reason the checklist
+				// itself stays out of the message list).
+				if (todoReminderText) {
+					messages = [
+						...messages,
+						createMessage(MessageRole.User, todoReminderText),
+					];
+				}
 
 				// Check if the current context uses reasoning_content (thinking mode).
 				// Reasoning models require special handling:
@@ -1825,6 +1873,10 @@ export class AgentLoop {
 
 			this._context.addMessage(response);
 			this._onDidReceiveMessage.fire(response);
+
+			// The reminder was delivered with this step's request: restart the
+			// interval so the model gets one nudge per interval, not one per step.
+			if (todoReminderText) this._todoReminder.markDelivered();
 
 			// ---- Step tracing: initialize step record ----
 			const stepRecord: IStepRecord = {
@@ -2020,8 +2072,17 @@ export class AgentLoop {
 
 				// The checklist is host state, not conversation: fire it so the terminal can
 				// render progress without polluting the context.
-				if (toolCall.name === 'todo_write' && !this._todoList.isEmpty) {
-					this._onDidUpdateTodos.fire(this._todoList.items);
+				if (toolCall.name === 'todo_write') {
+					if (!this._todoList.isEmpty) {
+						this._onDidUpdateTodos.fire(this._todoList.items);
+					}
+					// Every successful write re-anchors the reminder schedule, including
+					// `todos: []` — which is how the model says "tracking adds no value
+					// here", and must therefore stop the reminders. A REJECTED write
+					// (invalid list) leaves both the list and the schedule untouched.
+					if (result.success) {
+						this._todoReminder.onTodoWrite(this._todoList.items);
+					}
 				}
 
 				// Truncate large tool results to prevent context overflow
@@ -2050,6 +2111,10 @@ export class AgentLoop {
 			}
 
 			this._stepRecords.push(stepRecord);
+			// One completed model step. Counted only for steps that ran to the end of
+			// the iteration: the guard `return` above ends the run, so its step never
+			// needs a reminder.
+			this._todoReminder.onAssistantStep();
 			stepCount++;
 			} finally {
 				// Close this iteration's step span (idempotent; a no-op when
