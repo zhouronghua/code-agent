@@ -59,16 +59,39 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             body = {}
         with LOCK:
+            index = len(REQUESTS)
             REQUESTS.append(body)
+            seen_marker = any(MARKER in flatten(r) for r in REQUESTS)
         time.sleep(DELAY)
-        resp = {
-            "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
-            "model": body.get("model", "mock"),
-            "choices": [{"index": 0,
-                         "message": {"role": "assistant", "content": "still working"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
+        # Content-only replies end the run after one step, which left the test
+        # asserting "no marker in the requests after the undo" against an EMPTY
+        # list — a vacuous pass. Answer the step that carries the hint with a
+        # real (slow) tool call instead: the run then keeps going past the undo
+        # and issues a request whose context we can actually inspect.
+        if seen_marker and index <= 1:
+            resp = {
+                "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
+                "model": body.get("model", "mock"),
+                "choices": [{"index": 0,
+                             "message": {"role": "assistant", "content": "",
+                                         "tool_calls": [{
+                                             "id": f"call_{index}",
+                                             "type": "function",
+                                             "function": {"name": "run_terminal",
+                                                          "arguments": json.dumps({"command": "sleep 4"})},
+                                         }]},
+                             "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
+        else:
+            resp = {
+                "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
+                "model": body.get("model", "mock"),
+                "choices": [{"index": 0,
+                             "message": {"role": "assistant", "content": "still working"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
         data = json.dumps(resp).encode()
         try:
             self.send_response(200)

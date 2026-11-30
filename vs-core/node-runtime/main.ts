@@ -100,7 +100,7 @@ const REPL_COMMAND_HELP = [
 	'/profile <name>          Switch config profile   (idle only)',
 	'/profiles                List configured profiles',
 	'/stream                  Toggle token streaming',
-	'/skill <name>            Activate a skill for this session   (idle only)',
+	'/skill [name]            Activate a skill for this session; no name clears it   (idle only)',
 	'/skills                  List loaded skills',
 	'/save [name]             Save the current session',
 	'/sessions                List sessions for THIS directory',
@@ -321,6 +321,7 @@ function createCompleter(
 	const knownCommands = [
 		'/resume', '/mode', '/profile', '/skill', '/use-skill',
 		'/save', '/sessions', '/new', '/auto-save', '/btw',
+		'/btw-undo', '/unbtw',
 		'/stream', '/profiles', '/skills', '/parallel',
 		'/continue', '/delete-session', '/help', '/cancel',
 		'/tasks', '/task', '/delete-task',
@@ -842,10 +843,22 @@ Intervention:
                  plan is dropped, and the agent pivots to the new instruction.
   /btw cancel    Cancel the currently running tool (e.g., a long build or
                  poll). The agent will continue with the next step.
+  /btw-undo [all]  Take back /btw hints that are still steering the context
+                 (alias /unbtw). Retracts the newest hint, or every live hint
+                 with "all". It removes the injected User message, strips the
+                 "## User Intervention (via /btw)" block out of the system
+                 prompt, drops hints that were queued but never sent, and
+                 restores the original task anchor when a hint superseded it.
+                 Works while idle AND while a task runs. Hints already folded
+                 into a compaction summary cannot be removed individually —
+                 the reply says so instead of pretending.
+  /skill         Type /skill with NO name to clear the skill activated this
+                 session (same for /use-skill).
 
 While a task is running (no need to wait for it to finish):
   Immediate   /mode /stream /tasks /task /sessions /skills /save /help /cancel,
-              /profiles /delete-task /delete-session, and exit / quit.
+              /btw-undo /unbtw /profiles /delete-task /delete-session,
+              and exit / quit.
               These only touch REPL state or signal the agent, so they run
               concurrently with the agent.
   Queued      A plain prompt is put in the queue and run right after the current
@@ -1715,7 +1728,7 @@ async function main() {
 		output: process.stdout,
 		completer: createCompleter(sessionManager, skillsLoader, taskLogManager),
 	});
-	console.log(`${C.dim}Commands: /mode, /profile, /profiles, /stream, /skill, /skills, /parallel, /btw, /help, exit${C.reset}`);
+	console.log(`${C.dim}Commands: /mode, /profile, /profiles, /stream, /skill, /skills, /parallel, /btw, /btw-undo, /help, exit${C.reset}`);
 	console.log(`${C.dim}Session:  /save, /sessions [/all], /resume [id], /new, /auto-save, /delete-session${C.reset}`);
 	console.log(`${C.dim}Tasks:   /tasks, /task <id>, /delete-task <id>${C.reset}`);
 	console.log(`${C.dim}Tip: /btw <hint> works any time (even while running). Conflicting instructions (e.g. "基于最新版本重新执行") auto-cancel the running tool/plan and pivot; /btw cancel aborts the current tool${C.reset}`);
@@ -2180,21 +2193,36 @@ async function main() {
 			return true;
 		}
 
-		if (trimmed.startsWith('/skill ')) {
-			const skillName = trimmed.slice(7).trim();
+		// `/skill` with NO name clears the activation. Until now that only worked
+		// for a literal `/skill ` (trailing space) — an invisible requirement, so
+		// users who activated a skill had no discoverable way back to the default
+		// prompt, and a bare `/skill` was forwarded to the LLM as a prompt.
+		if (trimmed === '/skill' || trimmed.startsWith('/skill ')) {
+			const skillName = trimmed.slice(6).trim();
 			// In REPL mode, no task description yet — but pass empty so the
 			// explicitly activated skill still gets its full content via buildSkillsContext.
 			const newExtra = buildSkillsContext(skillsLoader, skillName, undefined);
 			agentLoop.setExtraSystemPrompt(newExtra);
-			log(C.magenta, 'SKILL', skillName ? `Activated skill: ${skillName}` : 'Cleared active skill');
+			if (!skillName) {
+				log(C.magenta, 'SKILL', 'Cleared active skill — back to the default prompt (rules + auto-matched skills)');
+				return true;
+			}
+			const known = skillsLoader.skills.some(s => s.name === skillName);
+			log(C.magenta, 'SKILL', known
+				? `Activated skill: ${skillName}`
+				: `Activated skill: ${skillName} ${C.yellow}(not in the loaded skill list — /skills to check)${C.reset}`);
 			return true;
 		}
 
 		// ---- /use-skill: the completer advertises it, so it must behave like /skill ----
-		if (trimmed.startsWith('/use-skill ')) {
-			const skillName = trimmed.slice(11).trim();
+		if (trimmed === '/use-skill' || trimmed.startsWith('/use-skill ')) {
+			const skillName = trimmed.slice(10).trim();
 			const newExtra = buildSkillsContext(skillsLoader, skillName, undefined);
 			agentLoop.setExtraSystemPrompt(newExtra);
+			if (!skillName) {
+				log(C.magenta, 'SKILL', 'Cleared active skill — back to the default prompt (rules + auto-matched skills)');
+				return true;
+			}
 			const known = skillsLoader.skills.some(s => s.name === skillName);
 			log(C.magenta, 'SKILL', known
 				? `Activated skill: ${skillName}`

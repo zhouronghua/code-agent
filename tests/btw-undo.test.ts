@@ -14,6 +14,8 @@
  *    5. `/btw-undo all` retracts every live hint
  *    6. a session WITHOUT a ledger still works (marker fallback)
  *    7. `/btw-undo` is routed as an immediate command (allowed mid-run)
+ *    8. `--help`, `/help` and Tab completion actually SHOW `/btw-undo`, and a
+ *       bare `/skill` clears the activated skill instead of reaching the LLM
  *
  *  Run:
  *    npm run test:btw-undo
@@ -26,6 +28,8 @@ import {
 	IAgentMessage,
 	IToolResult,
 } from 'vs/workbench/services/agent/common/agentModels';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { ILLMProvider } from 'vs/workbench/services/agent/browser/llmProvider';
 import { AgentLoop } from 'vs/workbench/contrib/agent/common/agent';
 import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
@@ -388,6 +392,55 @@ console.log('\n[btw-undo] REPL routing');
 	// It must not be confused with /btw itself.
 	eq(decideRunningLine('/btw a hint', { agentRunning: true }).route, 'btw',
 		'/btw is still routed as an injection, not an undo');
+}
+
+// ---------------------------------------------------------------------------
+// 9. Discoverability: `--help` and Tab completion must SHOW the undo command
+//
+//    `/btw-undo` existed and worked, but `code-agent --help` only documented
+//    `/btw` and `/btw cancel`, and Tab completion did not know the name. A user
+//    who injected a wrong hint therefore concluded the hint was permanent. The
+//    contract asserted here is about *finding* it, which is why it reads the
+//    runtime source: the help text is a template literal inside `printHelp()`.
+// ---------------------------------------------------------------------------
+console.log('\n[btw-undo] discoverability (--help text + Tab completion)');
+
+{
+	const sourcePath = path.join(process.cwd(), 'vs-core', 'node-runtime', 'main.ts');
+	const source = fs.readFileSync(sourcePath, 'utf-8');
+
+	// The `--help` template, isolated so a match elsewhere in main.ts cannot
+	// satisfy these assertions by accident.
+	const helpStart = source.indexOf('function printHelp()');
+	const helpEnd = source.indexOf('Modes:', helpStart);
+	ok(helpStart >= 0 && helpEnd > helpStart, 'printHelp() was found in the runtime source');
+	const helpText = source.slice(helpStart, helpEnd);
+
+	ok(/\/btw-undo \[all\]/.test(helpText),
+		'--help documents /btw-undo [all]');
+	ok(/\/btw-undo/.test(helpText) && /alias \/unbtw/.test(helpText),
+		'--help names the /unbtw alias');
+	ok(/restores the original task anchor/.test(helpText),
+		'--help says a supersede is undone (the part users cannot guess)');
+	ok(/Immediate[\s\S]{0,400}?\/btw-undo/.test(helpText),
+		'--help lists /btw-undo among the commands that work while a task runs');
+	ok(/no name to clear/i.test(helpText),
+		'--help says a bare /skill clears the activated skill');
+
+	// Tab completion is the other place a user looks for a command name.
+	const completerStart = source.indexOf('function createCompleter(');
+	const completerEnd = source.indexOf('interface CLIOptions', completerStart);
+	const completerSource = source.slice(completerStart, completerEnd);
+	ok(/'\/btw-undo'/.test(completerSource), "Tab completion knows '/btw-undo'");
+	ok(/'\/unbtw'/.test(completerSource), "Tab completion knows '/unbtw'");
+
+	// The in-session `/help` list must carry it too.
+	ok(/\/btw-undo \[all\][^']*Remove wrong \/btw hints/.test(source),
+		'/help lists /btw-undo with a description');
+
+	// Bare `/skill` (no trailing space) must clear, not fall through to the LLM.
+	ok(/trimmed === '\/skill' \|\| trimmed\.startsWith\('\/skill '\)/.test(source),
+		'a bare /skill is handled as "clear the active skill"');
 }
 
 // ---------------------------------------------------------------------------
