@@ -391,8 +391,18 @@ export function collectRunEvidence(opts: IEvidenceOptions = {}): IRunEvidence {
 			}, taskId);
 		}
 
+		// The loop already records one `unknown-tool` issue signal per such
+		// failure (agent.ts `_noteSignal`). Re-deriving the same event from the
+		// failed execution's error text counted every one of them twice: the
+		// 14-day window reported "12x unknown-tool" over 6 recorded signals,
+		// which lets a one-off name clear the repeat bar. The text fallback is
+		// kept for logs written before the signal existed.
+		const recordedUnknownTools = new Set<string>();
 		for (const signal of log.issueSignals ?? []) {
 			noteIssue(signal.kind, taskId, signal.detail);
+			if (signal.kind === 'unknown-tool' && signal.detail) {
+				recordedUnknownTools.add(signal.detail);
+			}
 		}
 		for (const sw of log.modelSwitches ?? []) {
 			noteIssue(`model-switch:${sw.reason}`, taskId, `${sw.from} → ${sw.to}`);
@@ -416,7 +426,9 @@ export function collectRunEvidence(opts: IEvidenceOptions = {}): IRunEvidence {
 						taskIds: [],
 					}, taskId);
 					const unknown = /unknown tool:\s*(\S+)/i.exec(String(raw));
-					if (unknown) noteIssue('unknown-tool', taskId, unknown[1]);
+					if (unknown && !recordedUnknownTools.has(unknown[1])) {
+						noteIssue('unknown-tool', taskId, unknown[1]);
+					}
 				}
 				toolCalls.set(exec.toolName, stat);
 			}

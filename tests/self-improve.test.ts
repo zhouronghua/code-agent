@@ -605,7 +605,24 @@ async function testIssueSignals(): Promise<void> {
 	ok(evidence.issueGroups.some(g => g.kind === 'unknown-tool'),
 		'the evidence scan surfaces the recorded signal');
 	ok(evidence.failureGroups.some(g => g.tool === 'no_such_tool'), 'the tool failure is grouped by tool');
+	// One event, one count. The loop records the signal AND the failed execution
+	// carries the same name in its error text; deriving the signal from both made
+	// every unknown-tool event count twice (the 14-day window reported
+	// "12x unknown-tool" over 6 recorded signals), which lets a one-off event
+	// clear the >=3 "repeated signature" bar the loop uses to pick a defect.
+	const unknownGroup = evidence.issueGroups.find(g => g.kind === 'unknown-tool');
+	eq(unknownGroup?.count, 1, 'one unknown-tool event is counted once, not once per code path');
 	fs.rmSync(dir, { recursive: true, force: true });
+
+	// Logs written before the loop recorded the signal still have to be read
+	// from the error text — the dedupe must not remove that fallback.
+	const legacyDir = tmpDir('signals-legacy');
+	fs.writeFileSync(path.join(legacyDir, `${log.id}.json`),
+		JSON.stringify({ ...log, id: 'task_legacy', issueSignals: [], startedAt: Date.now() }));
+	const legacy = collectRunEvidence({ tasksDir: legacyDir, sessionsDir: legacyDir });
+	eq(legacy.issueGroups.find(g => g.kind === 'unknown-tool')?.count, 1,
+		'a pre-signal log still yields one unknown-tool issue from its error text');
+	fs.rmSync(legacyDir, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------
