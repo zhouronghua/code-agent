@@ -33,6 +33,7 @@ import { AgentLoop } from 'vs/workbench/contrib/agent/common/agent';
 import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
 import { AgentTool, ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
+import { ASK_MODE_PROMPT, PLAN_MODE_PROMPT, getSystemPrompt } from 'vs/workbench/contrib/agent/common/agentPrompts';
 
 let passed = 0;
 let failed = 0;
@@ -589,6 +590,60 @@ async function testNoWorkRunIsVerifiedOnce(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// 11. the prompt must match its verification effort to the request
+// ---------------------------------------------------------------------------
+
+/**
+ * Benchmark regression guard (`avg steps 3.6 -> 4.2`, `avg tool calls 2.8 -> 3.4`).
+ *
+ * The scored suite is five ONE-SHOT operations ("create hello.txt", "edit
+ * config.yaml", "write directory_structure.txt", ...) and every task text ends
+ * with 不要执行其他多余操作. Their recorded runs under the blanket protocol
+ * (`For EVERY user request ... read back the modified file`) still pay an extra
+ * step AND an extra tool call: 7 of the 15 runs in the scored state dir
+ * (logs/state/20261208-180553-default/tasks) end by re-reading the file their
+ * own write_file just confirmed, and the model's reasoning says so —
+ * "Verify with read_file.", "Verify by reading back." That is +1 step and +1 call
+ * on ~46% of the suite = the size of the swing this guard pins.
+ *
+ * The fix is a prompt, so the guard reads the prompt the provider actually
+ * receives: the protocol stays for multi-step work, but a single self-contained
+ * operation (and an explicit "don't do anything else") must not buy an
+ * exploration round, a re-read or extra checks.
+ */
+function testPromptEffortMatchesTheRequest(): void {
+	console.log('\n[11] the prompt scopes its protocol to work that needs it');
+
+	const agentPrompt = getSystemPrompt('agent', '/tmp/bench');
+	const flat = agentPrompt.replace(/\s+/g, ' ');
+
+	ok(!/For EVERY user request/i.test(flat),
+		'the long-form protocol is not demanded of every request');
+	ok(/single, self-contained operation/i.test(flat),
+		'a single, self-contained operation is named as the exempt case');
+	ok(/don'?t do anything (else|extra)/i.test(flat),
+		'an explicit "don\'t do anything else" instruction is honoured');
+	ok(/no re-reading of a file you just wrote/i.test(flat),
+		'a file the write tool just confirmed is not re-read');
+	ok(/no exploration round before it/i.test(flat),
+		'a single operation gets no exploration round it was not asked for');
+
+	// The safety net for real work must survive the scoping.
+	ok(/Always read a file before editing it/.test(flat),
+		'read-before-edit is still required');
+	ok(/run tests, check for errors|run the tests or build/i.test(flat),
+		'multi-step work must still be verified with tests/build');
+	ok(/Never execute destructive commands/.test(flat), 'the safety section is intact');
+	ok(/The poll tool will repeatedly run your check command/.test(flat),
+		'the poll/waiting strategy is intact');
+	ok(/read_file, search_text/.test(flat), 'the exploration tools are still named');
+
+	// Scoped to the agent prompt: ask/plan modes are untouched by this fix.
+	ok(/READ-ONLY mode/.test(ASK_MODE_PROMPT), 'ask mode stays read-only');
+	ok(/Do not execute the plan/.test(PLAN_MODE_PROMPT), 'plan mode still only plans');
+}
+
+// ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
 	console.log('agent-harness (meta-harness borrowings) tests');
@@ -604,6 +659,7 @@ async function main(): Promise<void> {
 	await testTruncationFallbackKeepsTheGoal();
 	await testAgentLoopPinsTheTask();
 	await testNoWorkRunIsVerifiedOnce();
+	testPromptEffortMatchesTheRequest();
 
 	console.log(`\n${passed} passed, ${failed} failed`);
 	if (failed > 0) {
