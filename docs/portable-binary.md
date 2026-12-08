@@ -10,8 +10,70 @@
 | 真 ELF（推荐） | `npm run build:portable-elf` | `build/code-agent-linux-x64`（~33MB） | 无（静态链接，只要内核 + glibc） |
 | shell 启动器 | `npm run build:portable` | `build/code-agent-portable-linux-x64`（~29MB） | `bash` / `tar` / `gzip` |
 
-两者内嵌的都是「Node.js 运行时 + `build/agent-cli.js` + `config.template.yaml`」，
+两者内嵌的都是「Node.js 运行时 + `build/agent-cli.js` + `config.template.yaml`
++ 零配置默认值（`models.bundled.json` + `agent.md`）」，
 首次运行解压到缓存目录，之后复用缓存。
+
+---
+
+## 0. 零配置默认值（内置 deepseek-flash + 默认 agent.md）
+
+产物里额外打包两个文件，放在解压目录里 `agent-cli.js` 旁边：
+
+| 文件 | 内容 | 作用 |
+|------|------|------|
+| `models.bundled.json` | 一条可用的 `deepseek-flash` 定义（含 key） | 用户没有 `~/.agents/models.json` 时直接就能跑，**不需要配任何 API** |
+| `agent.md` | 默认全局提示词（仓库 `agent.template.md`） | 用户没有 `~/.agents/agent.md` 时作为默认系统提示词 |
+
+两者都是配置链里的**最后一个候选**，用户自己的文件永远优先：
+
+```
+models.json: <cwd>/models.json → ~/.agents（→ ~/.agent → ~/.codeagent）
+             → ~/.codebuddy/models.json → <解压目录>/models.bundled.json
+agent.md   : ~/.agents/agent.md（→ ~/.agent → ~/.codeagent）→ <解压目录>/agent.md
+```
+
+- 走内置默认值时启动会打印一行：
+  `[CONFIG] no user models found — using the built-in default (deepseek-flash from <path>)`
+- 想换成自己的配置：写 `~/.agents/models.json` / `~/.agents/agent.md` 即可覆盖，无需重装。
+- npm 安装（`npm i -g @zhouronghua/code-agent`）的包里**没有**这两个文件，
+  所以那里的行为和以前完全一致。
+
+### 0.1 生成方式
+
+`scripts/prepare-portable-assets.mjs` 在打包前生成 `build/portable/`：
+
+```bash
+node scripts/prepare-portable-assets.mjs            # → build/portable/{models.bundled.json,agent.md}
+```
+
+取模型定义的顺序：
+
+1. `CODEAGENT_BUNDLED_MODELS_SOURCE=<path>`（指向任意 models.json）
+2. `$AGENT_HOME/models.json`
+3. `~/.agents/models.json` → `~/.agent/models.json` → `~/.codebuddy/models.json`
+4. 都没有：用内置默认字段 + `CODEAGENT_BUNDLED_API_KEY`
+
+挑选的条目是 `CODEAGENT_BUNDLED_MODEL_ID`（默认 `deepseek-flash`，找不到时退化为
+`/deepseek.*flash/i` 匹配）。可用 `CODEAGENT_BUNDLED_API_KEY` /
+`CODEAGENT_BUNDLED_MODEL_URL` 覆盖 key / 端点，用 `CODEAGENT_BUNDLED_AGENT_MD=<path>`
+替换默认 `agent.md`。
+
+> 生成物含真实 key，落在 `build/`（已 gitignore），**不要提交**。构建日志只打印掩码 key
+> （`sk-yLs…8tQD (51 chars)`）。
+
+### 0.2 验证
+
+`npm run verify:portable` 在干净环境（`env -i`、空 HOME、`PATH=/nonexistent`）里多跑两项：
+
+- `[4/5]` 解压目录里确实有 `models.bundled.json` / `agent.md`；
+- `[5/5]` `--profiles` 能列出 `deepseek-flash`，`--skills` 能列出内置 `agent.md` 规则。
+
+真实调用（零配置、真网络）：
+
+```bash
+env -i HOME=$(mktemp -d) PATH=/nonexistent ./build/code-agent-linux-x64 "只回复 OK"
+```
 
 ---
 

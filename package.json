@@ -1,6 +1,6 @@
 {
   "name": "@zhouronghua/code-agent",
-  "version": "0.3.73",
+  "version": "0.3.74",
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
   },
@@ -80,6 +80,7 @@
     "build/agent-cli.js",
     "build/agent-cli.js.map",
     "config.template.yaml",
+    "agent.template.md",
     "docs/self-evolve.md",
     "docs/meta-harness-borrowings.md",
     "docs/deepseek-harness-borrowings.md",

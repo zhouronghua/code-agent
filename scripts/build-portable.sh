@@ -32,20 +32,25 @@ fi
 echo ">> building release bundle ..."
 npm run build:release >/dev/null
 
+echo ">> preparing bundled defaults (models.bundled.json + agent.md) ..."
+node scripts/prepare-portable-assets.mjs --out build/portable
+
 out="build/code-agent-portable-linux-x64"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# 3) 准备内嵌内容: node(已 strip) + agent-cli.js + 配置模板
+# 3) 准备内嵌内容: node(已 strip) + agent-cli.js + 配置模板 + 零配置默认值
 cp "$NODE_SRC_BIN" "$work/node"
 chmod +x "$work/node"
 strip "$work/node" 2>/dev/null && echo ">> stripped embedded node" || true
 cp build/agent-cli.js        "$work/agent-cli.js"
 cp build/config.template.yaml "$work/config.template.yaml"
+cp build/portable/models.bundled.json "$work/models.bundled.json"
+cp build/portable/agent.md            "$work/agent.md"
 echo ">> embedded node: $("$NODE_SRC_BIN" --version)  from: $NODE_SRC_BIN"
 
 # 4) 压缩
-tar -C "$work" -czf "$work/payload.tgz" node agent-cli.js config.template.yaml
+tar -C "$work" -czf "$work/payload.tgz" node agent-cli.js config.template.yaml models.bundled.json agent.md
 
 # 5) 拼装: launcher 头 + 分隔标记 + 二进制 payload
 build_id="$(date +%s)"

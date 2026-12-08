@@ -27,7 +27,7 @@ import {
 	newAgentHomeDir,
 } from 'vs/workbench/contrib/agent/common/agentHome';
 import { SkillsLoader } from 'vs/workbench/contrib/agent/common/agentSkills';
-import { loadConfig, providerForVendor, apiBaseFor, modelEntryToProfile } from 'vs/workbench/contrib/agent/common/agentConfig';
+import { loadConfig, listProfiles, providerForVendor, apiBaseFor, modelEntryToProfile } from 'vs/workbench/contrib/agent/common/agentConfig';
 
 let passed = 0;
 let failed = 0;
@@ -639,6 +639,146 @@ function testModelsJsonProfiles(): void {
 	eq(noModelField.api_base, 'https://api.enflame.cn/v1', 'the OpenAI base keeps its /v1 segment');
 }
 
+/**
+ * Zero-config contract of the portable binary.
+ *
+ * The artifact ships `models.bundled.json` (deepseek-flash) and a default
+ * `agent.md` next to its own bundle, so a binary copied onto a bare machine runs
+ * without any `~/.agents` setup. Those two files must be the LAST candidate:
+ * a single user `models.json` / `agent.md` has to win, otherwise the bundled key
+ * would silently shadow the user's own configuration.
+ */
+function testBundledDefaults(): void {
+	console.log('\n[bundled defaults]');
+
+	const sandbox = tmpDir('bundled');
+	const fakeHome = path.join(sandbox, 'home');
+	const bundle = path.join(sandbox, 'bundle');
+	const cwd = path.join(sandbox, 'cwd');
+	const emptyBundle = path.join(sandbox, 'empty-bundle');
+	fs.mkdirSync(path.join(fakeHome, '.agents'), { recursive: true });
+	fs.mkdirSync(bundle, { recursive: true });
+	fs.mkdirSync(emptyBundle, { recursive: true });
+	fs.mkdirSync(cwd, { recursive: true });
+
+	const bundledModels = path.join(bundle, 'models.bundled.json');
+	const bundledAgentMd = path.join(bundle, 'agent.md');
+	fs.writeFileSync(bundledModels, JSON.stringify({
+		models: [{
+			id: 'deepseek-flash',
+			name: 'custom',
+			vendor: 'enflameapi',
+			apiKey: 'sk-bundled-key',
+			url: 'https://api.enflame.cn/v1/chat/completions',
+			maxInputTokens: 1024000,
+			maxOutputTokens: 393216,
+			supportsToolCall: true,
+			supportsImages: false,
+			supportsReasoning: false,
+		}],
+		availableModels: ['deepseek-flash'],
+	}));
+	fs.writeFileSync(bundledAgentMd, '# 内置默认规则\n\nBUNDLED_DEFAULT_MARKER\n');
+
+	const saved = {
+		home: process.env.HOME,
+		agentHome: process.env.AGENT_HOME,
+		codeAgentHome: process.env.CODE_AGENT_HOME,
+		bundledDir: process.env.CODEAGENT_BUNDLED_DIR,
+		profile: process.env.AGENT_PROFILE,
+		model: process.env.LLM_MODEL,
+		provider: process.env.LLM_PROVIDER,
+		apiBase: process.env.LLM_API_BASE,
+		openaiKey: process.env.OPENAI_API_KEY,
+		anthropicKey: process.env.ANTHROPIC_API_KEY,
+		cwd: process.cwd(),
+	};
+	delete process.env.AGENT_HOME;
+	delete process.env.CODE_AGENT_HOME;
+	delete process.env.AGENT_PROFILE;
+	delete process.env.LLM_MODEL;
+	delete process.env.LLM_PROVIDER;
+	delete process.env.LLM_API_BASE;
+	delete process.env.OPENAI_API_KEY;
+	delete process.env.ANTHROPIC_API_KEY;
+	process.env.HOME = fakeHome;
+	process.env.CODEAGENT_BUNDLED_DIR = bundle;
+	process.chdir(cwd);
+
+	try {
+		// (1) No user config at all: the bundled entry is used, end to end.
+		const bare = loadConfig();
+		eq(bare.profileName, 'deepseek-flash', 'zero config selects the bundled model');
+		eq(bare.agentConfig.model, 'deepseek-flash', 'the bundled model name reaches the provider');
+		eq(bare.agentConfig.apiKey, 'sk-bundled-key', 'the bundled API key is used (no env var needed)');
+		eq(bare.agentConfig.apiBase, 'https://api.enflame.cn/v1', 'the bundled endpoint is used');
+		eq(bare.modelsFilePath, bundledModels, 'the bundled models file is reported as the source');
+		ok(bare.bundledDefaultsInUse, 'the run is flagged as using bundled defaults (so the CLI can say so)');
+		ok(listProfiles().some(p => p.name === 'deepseek-flash'),
+			'--profiles lists the bundled model on a bare machine');
+
+		const bareInstructions = agentInstructionFiles(cwd);
+		eq(bareInstructions[0], bundledAgentMd, 'the bundled agent.md is the global instruction file');
+		ok(bareInstructions.includes(path.join(cwd, '.agents', 'agent.md')),
+			'project instructions still load after the bundled global file');
+		const bareLoader = new SkillsLoader();
+		bareLoader.loadAgentMdFiles(bareInstructions);
+		ok(bareLoader.buildPreloadRulesPromptSection().includes('BUNDLED_DEFAULT_MARKER'),
+			'the bundled instructions actually reach the prompt');
+
+		// (2) A user models.json wins over the bundled one.
+		const userModels = path.join(fakeHome, '.agents', 'models.json');
+		fs.writeFileSync(userModels, JSON.stringify({
+			models: [{
+				id: 'my-model', vendor: 'enflameapi', apiKey: 'sk-user-key',
+				url: 'https://api.enflame.cn/v1/chat/completions',
+				maxInputTokens: 1000, maxOutputTokens: 100,
+			}],
+		}));
+		const configured = loadConfig();
+		eq(configured.profileName, 'my-model', 'a user models.json takes precedence over the bundled one');
+		eq(configured.agentConfig.apiKey, 'sk-user-key', 'the bundled key never shadows a user key');
+		eq(configured.modelsFilePath, userModels, 'the user models.json is reported as the source');
+		ok(!configured.bundledDefaultsInUse, 'a configured run is not flagged as bundled defaults');
+
+		// (3) A user global agent.md wins over the bundled one.
+		const userAgentMd = path.join(fakeHome, '.agents', 'agent.md');
+		fs.writeFileSync(userAgentMd, '# 我的全局规则\n');
+		eq(agentInstructionFiles(cwd)[0], userAgentMd, 'a user ~/.agents/agent.md takes precedence');
+		const userLoader = new SkillsLoader();
+		userLoader.loadAgentMdFiles(agentInstructionFiles(cwd));
+		ok(!userLoader.buildPreloadRulesPromptSection().includes('BUNDLED_DEFAULT_MARKER'),
+			'the bundled instructions are not injected once the user has their own');
+
+		// (4) Builds without packaged assets (npm install) behave as before.
+		fs.rmSync(path.join(fakeHome, '.agents', 'models.json'));
+		fs.rmSync(userAgentMd);
+		process.env.CODEAGENT_BUNDLED_DIR = emptyBundle;
+		const noAssets = loadConfig();
+		eq(noAssets.modelsFilePath, undefined, 'no models.json and no bundled file ⇒ no models source');
+		ok(!noAssets.bundledDefaultsInUse, 'a build without packaged assets is not flagged');
+		eq(agentInstructionFiles(cwd)[0], path.join(fakeHome, '.agents', 'agent.md'),
+			'without bundled assets the home candidate path is returned unchanged');
+	} finally {
+		process.chdir(saved.cwd);
+		process.env.HOME = saved.home;
+		const restore = (key: string, value: string | undefined) => {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		};
+		restore('AGENT_HOME', saved.agentHome);
+		restore('CODE_AGENT_HOME', saved.codeAgentHome);
+		restore('CODEAGENT_BUNDLED_DIR', saved.bundledDir);
+		restore('AGENT_PROFILE', saved.profile);
+		restore('LLM_MODEL', saved.model);
+		restore('LLM_PROVIDER', saved.provider);
+		restore('LLM_API_BASE', saved.apiBase);
+		restore('OPENAI_API_KEY', saved.openaiKey);
+		restore('ANTHROPIC_API_KEY', saved.anthropicKey);
+		fs.rmSync(sandbox, { recursive: true, force: true });
+	}
+}
+
 function main(): void {
 	testHomeResolution();
 	testLegacyMigration();
@@ -648,6 +788,7 @@ function main(): void {
 	testSkillDiscovery();
 	testSkillAutoMatchWordBoundary();
 	testModelsJsonProfiles();
+	testBundledDefaults();
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);
 }

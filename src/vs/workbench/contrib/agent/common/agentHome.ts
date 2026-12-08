@@ -26,6 +26,11 @@
  *    <project>/.agents/agent.md           project instructions (loaded after the global one)
  *    <project>/.agent/agent.md            previous project location, still read
  *
+ *  The portable binary also ships defaults NEXT TO its own bundle
+ *  (`models.bundled.json`, `agent.md`, see bundledAssets.ts). They are the last
+ *  candidate everywhere, so a user's own configuration always wins and a bare
+ *  machine still starts with a working model + default instructions.
+ *
  *  `~/.agent/<entry>` and `~/.codeagent/<entry>` are kept only as pointers to
  *  `~/.agents/<entry>`; `AGENT_HOME=<dir>` overrides the whole home.
  *--------------------------------------------------------------------------------------------*/
@@ -33,6 +38,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { BUNDLED_AGENT_MD_FILE, bundledAssetPath } from './bundledAssets';
 
 /** Current user-level config directory name (`~/.agents`, plural). */
 export const AGENT_HOME_NAME = '.agents';
@@ -153,9 +159,15 @@ export function findAgentHomeFile(relative: string): string | undefined {
  */
 export function agentInstructionFiles(cwd: string = process.cwd()): string[] {
 	// One global file, from the home that owns it. `findAgentHomeFile` picks the
-	// newest home that actually has one; when none does, the newest home still
-	// names the candidate path (callers skip missing files).
-	const global = findAgentHomeFile('agent.md') ?? path.join(agentHomeDirs()[0], 'agent.md');
+	// newest home that actually has one; when none does, the portable build's
+	// bundled default is used (if this build ships one), and only then the newest
+	// home still names the candidate path (callers skip missing files).
+	//
+	// The bundled file is a DEFAULT system prompt, never an override: a single
+	// `~/.agents/agent.md` anywhere in the home chain wins over it.
+	const global = findAgentHomeFile('agent.md')
+		?? bundledAssetPath(BUNDLED_AGENT_MD_FILE)
+		?? path.join(agentHomeDirs()[0], 'agent.md');
 	const files = [
 		global,
 		path.join(cwd, PROJECT_AGENT_HOME_NAME, 'agent.md'),

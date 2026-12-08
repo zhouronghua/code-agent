@@ -1484,6 +1484,14 @@ async function main() {
 	// Load config (merges config.yaml + env vars + CLI flags)
 	let resolved = loadConfig(opts.profile);
 
+	// Zero-config run: the portable binary ships `models.bundled.json` next to its
+	// own bundle. Say so once — a user who then fails on the network should not
+	// have to guess which API key was used.
+	if (resolved.bundledDefaultsInUse) {
+		console.log(`${C.dim}[CONFIG] no user models found — using the built-in default`
+			+ ` (${resolved.profileName} from ${resolved.modelsFilePath})${C.reset}`);
+	}
+
 	// CLI sampling overrides — pin temperature / top-k for reproducible
 	// benchmark runs (takes precedence over config.yaml and models.json).
 	if (opts.temperature !== undefined) resolved.agentConfig.temperature = opts.temperature;

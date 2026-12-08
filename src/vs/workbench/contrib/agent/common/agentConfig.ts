@@ -8,7 +8,9 @@
  *    4. Global ~/.agents/config.yaml / config.json (legacy ~/.agent and
  *       ~/.codeagent are still read, and migrated on first start)
  *    5. models.json (CodeBuddy-compatible, ~/.agents/models.json or ~/.codebuddy/models.json)
- *    6. Built-in defaults
+ *    6. models.bundled.json shipped next to the CLI bundle by the portable build —
+ *       a zero-config default so a freshly copied binary runs without any setup
+ *    7. Built-in defaults
  *--------------------------------------------------------------------------------------------*/
 
 import * as fs from 'node:fs';
@@ -16,6 +18,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { IAgentConfig, DEFAULT_AGENT_CONFIG } from 'vs/workbench/services/agent/common/agentModels';
 import { agentHomeDirs, agentHomeFileCandidates } from './agentHome';
+import { BUNDLED_MODELS_FILE, bundledAssetPath } from './bundledAssets';
 
 /**
  * Remove a trailing YAML comment from a scalar value.
@@ -350,8 +353,12 @@ function findModelsJson(): string | undefined {
 		path.join(process.cwd(), 'models.json'),
 		...agentHomeFileCandidates('models.json'),
 		path.join(os.homedir(), '.codebuddy', 'models.json'),  // shared compat
+		// LAST: the portable binary's own model definition. Everything above is a
+		// real user choice and must keep winning; this entry only exists so a
+		// binary copied onto a bare machine works without creating any file.
+		bundledAssetPath(BUNDLED_MODELS_FILE),
 	];
-	return candidates.find(p => fs.existsSync(p));
+	return candidates.find((p): p is string => !!p && fs.existsSync(p));
 }
 
 /**
@@ -404,8 +411,14 @@ export function modelEntryToProfile(entry: ModelEntry): ConfigProfile {
 	};
 }
 
-/** Load models from a CodeBuddy-compatible models.json file */
-function loadModelsJson(): Record<string, ConfigProfile> | undefined {
+/**
+ * Load models from a CodeBuddy-compatible models.json file.
+ *
+ * Returns the file it actually used so the caller can tell a user config apart
+ * from the file the portable build ships (`models.bundled.json`) — the CLI
+ * prints a one-line notice only for the latter.
+ */
+function loadModelsJson(): { profiles: Record<string, ConfigProfile>; filePath: string } | undefined {
 	const modelsPath = findModelsJson();
 	if (!modelsPath) return undefined;
 
@@ -416,7 +429,7 @@ function loadModelsJson(): Record<string, ConfigProfile> | undefined {
 		for (const entry of data.models) {
 			profiles[entry.id] = modelEntryToProfile(entry);
 		}
-		return profiles;
+		return { profiles, filePath: modelsPath };
 	} catch {
 		return undefined;
 	}
@@ -447,6 +460,14 @@ export interface ResolvedConfig {
 	rulesDirs: string[];
 	profileName: string;
 	configFilePath?: string;
+	/** models.json actually used (user file, or the portable build's bundled default). */
+	modelsFilePath?: string;
+	/**
+	 * True when no user config supplies models and the run falls back to the
+	 * `models.bundled.json` shipped with the portable binary. The CLI prints a
+	 * one-line notice in that case so "it just works" is not magic.
+	 */
+	bundledDefaultsInUse: boolean;
 	mcpServers: McpServerEntry[];
 	/** All available model configs keyed by model id / profile name — used for model routing. */
 	profiles: Record<string, IAgentConfig>;
@@ -573,10 +594,10 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 	}
 
 	// Load models from models.json (CodeBuddy-compatible format)
-	const modelsProfiles = loadModelsJson();
-	if (modelsProfiles) {
+	const models = loadModelsJson();
+	if (models) {
 		// Merge: models.json provides model definitions, config.yaml profiles take precedence
-		fileConfig.profiles = { ...modelsProfiles, ...fileConfig.profiles };
+		fileConfig.profiles = { ...models.profiles, ...fileConfig.profiles };
 	}
 
 	// Resolve profile name with smart default: if only models.json is available
@@ -663,6 +684,8 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		rulesDirs,
 		profileName,
 		configFilePath: configPath,
+		modelsFilePath: models?.filePath,
+		bundledDefaultsInUse: !!models && models.filePath === bundledAssetPath(BUNDLED_MODELS_FILE),
 		mcpServers,
 		profiles,
 		modelRouting,
@@ -676,9 +699,9 @@ export function loadConfigForProfile(profileName: string): ResolvedConfig {
 
 export function listProfiles(): Array<{ name: string; provider: string; model: string }> {
 	// First check models.json
-	const modelsProfiles = loadModelsJson();
-	if (modelsProfiles) {
-		return Object.entries(modelsProfiles).map(([name, p]) => ({
+	const models = loadModelsJson();
+	if (models) {
+		return Object.entries(models.profiles).map(([name, p]) => ({
 			name,
 			provider: p.provider,
 			model: p.model,

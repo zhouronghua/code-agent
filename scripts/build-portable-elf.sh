@@ -38,6 +38,9 @@ trap 'rm -rf "$work"' EXIT
 echo ">> building release bundle ..."
 npm run build:release >/dev/null
 
+echo ">> preparing bundled defaults (models.bundled.json + agent.md) ..."
+node scripts/prepare-portable-assets.mjs --out build/portable
+
 echo ">> compiling launcher ..."
 # 静态链接 zlib：产物不依赖目标机的 libz.so。
 if ! gcc -O2 -Wall -Wextra -static -o "$work/launcher" scripts/portable-launcher.c -lz 2>"$work/gcc.log"; then
@@ -51,7 +54,9 @@ echo ">> packing payload ..."
 python3 scripts/pack-portable.py "$work/launcher" "$out" \
 	"node=$NODE_SRC_BIN" \
 	"agent-cli.js=build/agent-cli.js" \
-	"config.template.yaml=build/config.template.yaml"
+	"config.template.yaml=build/config.template.yaml" \
+	"models.bundled.json=build/portable/models.bundled.json" \
+	"agent.md=build/portable/agent.md"
 
 echo ">> embedded node: $("$NODE_SRC_BIN" --version)  from: $NODE_SRC_BIN"
 
