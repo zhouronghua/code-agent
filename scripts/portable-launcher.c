@@ -252,12 +252,16 @@ int main(int argc, char **argv) {
 	snprintf(node_path, sizeof(node_path), "%s/node", dir);
 	snprintf(js_path, sizeof(js_path), "%s/agent-cli.js", dir);
 
-	char **args = calloc((size_t)argc + 2, sizeof(char *));
+	/* argv[0] is the node path, argv[1] the bundle; the caller's args follow.
+	 * `argc` is at least 1 for every real invocation, but execve() may legally
+	 * pass an empty argv, so clamp it instead of writing past the array. */
+	int nargs = argc > 0 ? argc : 1;
+	char **args = calloc((size_t)nargs + 2, sizeof(char *));
 	if (!args) die_msg("out of memory building argv");
 	args[0] = node_path;
 	args[1] = js_path;
-	for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
-	args[argc + 1] = NULL;
+	for (int i = 1; i < nargs; i++) args[i + 1] = argv[i];
+	args[nargs + 1] = NULL;
 
 	execv(node_path, args);
 	die("cannot exec the embedded node runtime");
