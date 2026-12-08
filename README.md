@@ -100,15 +100,25 @@ Built with TypeScript, bundled with esbuild into a single executable JS file.
 npm install
 npm run build              # Development build
 npm run build:release      # Production build (minified)
-npm run build:portable     # Single-file offline binary (Node.js bundled, ~29MB)
+npm run build:portable-elf # Single-file ELF binary (Node.js bundled, ~33MB, no shell deps)
+npm run build:portable     # Single-file shell-launcher binary (Node.js bundled, ~29MB)
+npm run verify:portable    # Prove the artifact runs with no node/npm on PATH
 npm run pack               # Create distributable .tgz
 ```
 
 Offline-friendly distribution: `build/agent-cli.js` is a zero-dependency single JS
 file that only needs `node >= 18` on the target. If the target machine has no
-Node.js / no internet (cannot `npm install`), use `npm run build:portable` and copy
-`build/code-agent-portable-linux-x64` — a self-contained executable with the Node
-runtime embedded — then run it directly on any Linux host (bash/tar/gzip only).
+Node.js / no internet (cannot `npm install`), build a self-contained executable and
+copy it over:
+
+- `npm run build:portable-elf` → `build/code-agent-linux-x64`, a statically linked
+  ELF with the Node runtime embedded (no `bash`/`tar`/`gzip` needed on the target),
+- `npm run build:portable` → `build/code-agent-portable-linux-x64`, a shell launcher
+  with the same payload (needs `bash`/`tar`/`gzip`, which every Linux has).
+
+Both extract the embedded runtime into `${XDG_CACHE_HOME:-~/.cache}/codeagent-run/`
+on first run and reuse it afterwards. See `docs/portable-binary.md` for the design,
+the verification evidence, and why Node's official SEA / `pkg` are not used here.
 
 ## License
 

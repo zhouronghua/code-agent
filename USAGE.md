@@ -60,34 +60,49 @@ node agent-cli.js --help
 node agent-cli.js "your task"
 ```
 
-### 方法五：单文件二进制（自带 Node，离线拷贝即用）
+### 方法五：单文件可执行程序（自带 Node，离线拷贝即用）
 
 目标机器**无法访问外网 / 不想装 Node.js / 不想跑 npm install** 时，用本方法。
 产物是一个自包含单文件（内嵌 Node.js 运行时 + 编译后的 agent-cli.js），
-拷过去 `chmod +x` 后直接执行即可。
+拷过去 `chmod +x` 后直接执行即可。两种形态，按目标机情况二选一：
+
+| 形态 | 构建命令 | 产物 | 目标机额外依赖 |
+|------|----------|------|----------------|
+| **真 ELF（推荐）** | `npm run build:portable-elf` | `build/code-agent-linux-x64`（~33MB） | 无（静态链接，只要内核 + glibc） |
+| shell 启动器 | `npm run build:portable` | `build/code-agent-portable-linux-x64`（~29MB） | `bash` / `tar` / `gzip` |
 
 ```bash
-# 1. 构建（需要一台能跑 npm 的机器，产物 ~29MB）
-npm run build:portable
-#    或指定内嵌的 node： NODE_SRC_BIN=/path/to/node bash scripts/build-portable.sh
+# 1. 构建（需要一台能跑 npm 的机器）
+npm run build:portable-elf
+#    或指定内嵌的 node： NODE_SRC_BIN=/path/to/node bash scripts/build-portable-elf.sh
+#    需要 bash/tar/gzip 兜底时： npm run build:portable
 
-# 2. 拷贝产物到目标 Linux 机器
-scp build/code-agent-portable-linux-x64 user@target:~/
+# 2. 自检：把 PATH 指向不含 node 的目录，直接跑产物
+npm run verify:portable
 
-# 3. 目标机器上直接执行（无需 node / npm / 外网）
-chmod +x code-agent-portable-linux-x64
-./code-agent-portable-linux-x64 --help
-./code-agent-portable-linux-x64 "your task"
+# 3. 拷贝产物到目标 Linux 机器
+scp build/code-agent-linux-x64 user@target:~/
+
+# 4. 目标机器上直接执行（无需 node / npm / 外网）
+chmod +x code-agent-linux-x64
+./code-agent-linux-x64 --help
+./code-agent-linux-x64 "your task"
 ```
 
 说明：
 
-- 产物依赖目标机自带的 `bash` / `tar` / `gzip`（Linux 基本都有），**不需要 Node.js**。
-- 首次运行会把内嵌内容解压缓存到 `${XDG_CACHE_HOME:-~/.cache}/codeagent-run/`，
-  之后直接复用缓存，接近原生启动速度。
+- **真 ELF 形态**：启动器是静态链接 zlib 的 C 程序（`scripts/portable-launcher.c`），
+  内嵌 payload 用 zlib 压缩，运行时解压到缓存目录后 `exec` 内嵌 node。
+  目标机不需要 `bash` / `tar` / `gzip`，`PATH=/nonexistent` 也能跑。
+- 首次运行会把内嵌内容解压缓存到 `${CODEAGENT_RUN_DIR:-${XDG_CACHE_HOME:-~/.cache}/codeagent-run}/<指纹>`，
+  之后直接复用缓存，接近原生启动速度。缓存目录不可写时自动回退到 `/tmp/codeagent-run`。
 - 内嵌 Node 来自构建机的 `node`（默认取 `PATH` 中的 node）。
   若目标机器系统更老（glibc 更低），请用 `NODE_SRC_BIN` 指定一个与目标机兼容的
   node 再构建（建议先在一台与目标机同代的机器上验证 `node --version` 可运行）。
+- 产物是 **x86-64 Linux** 专用；换架构需在对应架构的构建机上重新构建。
+- 为什么不用 Node 官方 SEA / `pkg`：见 `docs/portable-binary.md`（本机 node 18 无
+  `--experimental-sea-config`，node 20+ 官方构建要求 glibc ≥ 2.28，`pkg` 的 base
+  binary 走 GitHub release CDN 在本网络不可达）。
 - **Langfuse tracing 在便携版中不可用**：便携包只内嵌 `agent-cli.js`，不含
   `@langfuse/*` / `@opentelemetry/*`（它们按需懒加载）。启动时会打印
   `[TRACING] Langfuse SDK failed to load — tracing disabled for this run`，
