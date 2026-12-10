@@ -13,10 +13,24 @@ alwaysApply: true
 **本仓库默认要求**：完成代码修改后，默认执行「升级版本号 → 重新构建打包 → 本地/容器安装验证 →
 生成 commit → push」，不要只改代码就结束。
 
-### 1.1 升级版本号（第一步）
+### 1.1 升级版本号（第一步，**仅"有修改"时**）
 
 修改 `package.json` 的 `version`（默认补丁位 +1，如 `0.3.36` → `0.3.37`；破坏性变更升次版本）。
 **必须**在构建前改完，保证 `code-agent-<version>.tgz` 与 commit 一一对应。
+
+**但"有修改"指会进交付产物的修改**：只有改动 `package.json` 的 `files` 白名单里那些文件
+（`build/agent-cli.js`、`docs/*.md`、`USAGE.md`、`config.template.yaml`、`agent.template.md`
+等）才升版本号。
+
+- 纯规则/元数据改动（`.agents/`、`.gitignore`、`scripts/`、`tests/` 等**不进 tarball** 的内容）
+  **不升版本号**，commit 用 `docs:`/`test:`，不要为了"流程完整"空转一个版本号 ——
+  否则同一个 bundle 对应多个版本号，反而破坏"tgz ↔ commit 一一对应"。
+- 判定方法（以包内实际内容为准，不靠猜）：
+
+```bash
+tar tzf zhouronghua-code-agent-<version>.tgz | grep -E '^package/(\.agents|docs)/'
+# 有输出 = 该路径在包内，改了就要升版本；.agents/ 永远无输出 → 不升版本
+```
 
 ### 1.2 重新构建打包
 
