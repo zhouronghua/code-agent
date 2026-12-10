@@ -42,11 +42,17 @@ const LONG_ANSWER = [
 ].join('\n');
 
 /** Run the packaged CLI once against a mock OpenAI-compatible endpoint. */
-async function runBatch({ mode }) {
+async function runBatch({ mode, work: reuseWork, extraArgs = [] }) {
+	const requests = [];
 	const server = http.createServer((req, res) => {
 		let raw = '';
 		req.on('data', c => { raw += c; });
 		req.on('end', () => {
+			requests.push({ messages: -1, model: 'unparsed', bytes: raw.length });
+			try {
+				const parsed = JSON.parse(raw);
+				requests[requests.length - 1] = { messages: (parsed.messages || []).length, model: parsed.model };
+			} catch { /* not JSON: keep the diagnostic entry */ }
 			if (mode === 'fail') {
 				res.writeHead(400, { 'Content-Type': 'application/json' });
 				res.end(JSON.stringify({ error: { message: 'invalid request', type: 'invalid_request_error' } }));
@@ -62,10 +68,13 @@ async function runBatch({ mode }) {
 	await new Promise(r => server.listen(0, '127.0.0.1', r));
 	const port = server.address().port;
 
-	const work = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-exit-'));
+	const work = reuseWork || fs.mkdtempSync(path.join(os.tmpdir(), 'batch-exit-'));
 	const home = path.join(work, 'home');
 	fs.mkdirSync(home, { recursive: true });
-	fs.writeFileSync(path.join(work, 'config.yaml'), [
+	{
+		// Always (re)write the config: the mock listens on a NEW port per run, so a
+		// resumed run must be pointed at the server that is actually alive.
+		fs.writeFileSync(path.join(work, 'config.yaml'), [
 		'active_profile: mock-openai',
 		'agent:',
 		'  max_steps: 6',
@@ -83,6 +92,7 @@ async function runBatch({ mode }) {
 		'    api_base: http://127.0.0.1:' + port + '/v1',
 		'',
 	].join('\n'));
+	}
 
 	const logFile = path.join(work, 'batch.log');
 	const resultFile = path.join(work, 'batch-result.json');
@@ -100,6 +110,7 @@ async function runBatch({ mode }) {
 		'--batch-result', resultFile,
 		'--cwd', work,
 		'--memory', 'off',
+		...extraArgs,
 	], { cwd: work, env, stdio: ['ignore', 'pipe', 'pipe'] });
 
 	let out = '';
@@ -119,8 +130,8 @@ async function runBatch({ mode }) {
 	await new Promise(r => server.close(r));
 	const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf-8') : '';
 	const result = fs.existsSync(resultFile) ? JSON.parse(fs.readFileSync(resultFile, 'utf-8')) : null;
-	fs.rmSync(work, { recursive: true, force: true });
-	return { code, out, log, result, elapsedMs };
+	if (!reuseWork) fs.rmSync(work, { recursive: true, force: true });
+	return { code, out, log, result, elapsedMs, work, home, requests };
 }
 
 const lastLine = text => text.trimEnd().split('\n').pop() || '';
@@ -166,6 +177,47 @@ console.log('\n[B] --batch FAILED keeps the whole log and exits 1');
 	ok(/\[BATCH\]\s*FAILED/.test(stripAnsi(lastLine(log))),
 		`the log's LAST line is the [BATCH] FAILED summary (got ${JSON.stringify(lastLine(log).slice(0, 80))})`);
 	ok(stripAnsi(lastLine(log)) === stripAnsi(lastLine(out)), 'the failing run also flushes its log completely');
+}
+
+// --- C: a batch run leaves a RESUMABLE session ------------------------------
+// Background runs used to persist only a task log: the context was never
+// written to ~/.agents/sessions, so `--resume` had nothing to find and there was
+// no way to continue a finished cron run with a follow-up prompt.
+console.log('\n[C] --batch saves a session, and --batch --session <id> continues it');
+{
+	const first = await runBatch({ mode: 'ok', work: fs.mkdtempSync(path.join(os.tmpdir(), 'batch-session-')) });
+	const sessDir = path.join(first.home, 'sessions');
+	const files = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter(f => f.startsWith('session_')) : [];
+	console.log(`  sessions saved=${files.length} sessionId=${first.result?.sessionId || '(none)'}`);
+
+	ok(files.length >= 1, `the batch run persisted a session file (found ${files.length})`);
+	ok(!!first.result?.sessionId, 'the JSON summary reports the session id to resume from');
+	ok(first.out.includes(first.result?.sessionId || '\u0000'),
+		'the session id is printed, so a cron log is enough to find it later');
+
+	const sid = first.result?.sessionId;
+	const before = first.requests.length ? first.requests[first.requests.length - 1].messages : 0;
+
+	// Continue the SAME session with a new prompt, in the same cwd + agent home.
+	const second = await runBatch({ mode: 'ok', work: first.work, extraArgs: ['--session', sid, '继续上一步'] });
+	const resumed = second.requests.length ? second.requests[0].messages : 0;
+	console.log(`  resume run: exit=${second.code} messages before=${before} after=${resumed}`);
+
+	ok(second.code === 0, `the resumed run exits 0 (got ${second.code})`);
+	ok(resumed > before, `the resumed run carried the earlier context into the new prompt (${before} -> ${resumed} messages)`);
+	ok(second.result?.sessionId === sid, 'the follow-up UPDATES that session instead of creating another one');
+
+	const sessionFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter(f => f.startsWith('session_')) : [];
+	ok(sessionFiles.length === files.length, 'no duplicate session file was created by the follow-up');
+
+	// Bare `--resume` (no id) must mean "this directory's latest session" in batch too.
+	const third = await runBatch({ mode: 'ok', work: first.work, extraArgs: ['--resume', '再继续一步'] });
+	const thirdMessages = third.requests.length ? third.requests[0].messages : 0;
+	console.log(`  --resume run: exit=${third.code} messages=${thirdMessages} sessionId=${third.result?.sessionId}`);
+	ok(third.code === 0, `--batch --resume exits 0 (got ${third.code})`);
+	ok(thirdMessages > resumed, `--batch --resume carried the context too (${resumed} -> ${thirdMessages} messages)`);
+
+	fs.rmSync(first.work, { recursive: true, force: true });
 }
 
 console.log(failed === 0 ? '\nE2E PASSED' : '\nE2E FAILED');

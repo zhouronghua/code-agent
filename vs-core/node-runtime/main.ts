@@ -1261,6 +1261,54 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 	agentLoop.registerTodoTool();
 	agentLoop.setExtraSystemPrompt(buildSkillsContext(skillsLoader, opts.useSkill, task));
 
+	// ---- Session continuity for background runs ----
+	// A batch run used to persist ONLY a task log, so the context was unreachable
+	// once the process exited: `--resume` found nothing and there was no way to
+	// continue a finished cron run with a follow-up prompt. Background work now
+	// saves and restores sessions like the interactive REPL does.
+	//
+	//   code-agent --batch "task"                      -> saves session, prints id
+	//   code-agent --batch --session <id> "下一步..."  -> same context, new prompt
+	//   code-agent --batch --resume "下一步..."        -> latest session in this cwd
+	const batchSessionManager = new AgentSessionManager(process.cwd());
+	let currentSessionId: string | undefined;
+	let currentSessionName = '';
+	const sessionToResume = opts.sessionId
+		? batchSessionManager.loadSession(opts.sessionId)
+		: opts.resumeLatest
+			? batchSessionManager.getLatestSessionForCwd(process.cwd())
+			: undefined;
+	if (sessionToResume) {
+		modeManager.switchMode(sessionToResume.mode);
+		// Rebuild the skills/rules context from the CURRENT install instead of
+		// replaying the stored one, so a resumed run picks up newer rules.
+		agentLoop.restoreFromSession(
+			sessionToResume.messages,
+			sessionToResume.systemPrompt || '',
+			buildSkillsContext(skillsLoader, opts.useSkill, undefined) || '',
+		);
+		currentSessionId = sessionToResume.id;
+		currentSessionName = sessionToResume.name;
+		const when = new Date(sessionToResume.updatedAt).toLocaleString();
+		console.log(`${C.magenta}[SESSION]${C.reset} Resumed session "${currentSessionName || currentSessionId}" `
+			+ `(${sessionToResume.messageCount} msgs, last updated ${when}) — continuing with the new prompt`);
+	} else if (opts.sessionId) {
+		// An explicit id that does not exist must fail loudly: silently starting a
+		// fresh session is exactly the "lost my context" surprise this guards against.
+		console.error(`${C.yellow}[SESSION]${C.reset} Session "${opts.sessionId}" not found in ${storageSettings().sessionsDir}`);
+		releaseLock?.();
+		await teardownLog();
+		process.exitCode = 1;
+		return;
+	} else if (opts.resumeLatest) {
+		console.error(`${C.yellow}[SESSION]${C.reset} No saved session for this directory: ${process.cwd()}`);
+		console.error(`${C.dim}  Use --sessions to list sessions, or --session <id> to pick one.${C.reset}`);
+		releaseLock?.();
+		await teardownLog();
+		process.exitCode = 1;
+		return;
+	}
+
 	// Wire the 保底 (guaranteed fallback) model: batch/cron runs must survive an
 	// access timeout on the primary model by switching to the fallback model.
 	wireModelFallback(agentLoop, new ModelRouter(resolved.modelRouting, resolved.profiles, config));
@@ -1320,6 +1368,30 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 		console.log(`${C.yellow}[BATCH]${C.reset} failed to save task log: ${(e as Error).message}`);
 	}
 
+	// Persist the CONTEXT, not just the execution log: this is what makes a finished
+	// background run resumable (`--batch --session <id> "next prompt"`). Skipped when
+	// storage says not to save sessions (benchmarks/CI redirect state to a throwaway dir).
+	let sessionId: string | undefined;
+	try {
+		if (storageSettings().saveSessions) {
+			const state = agentLoop.exportSessionState();
+			if (state.messages.length > 0) {
+				const saved = batchSessionManager.saveSession(
+					currentSessionId || batchSessionManager.generateId(),
+					currentSessionName || `batch ${new Date(startedAt).toISOString()}`,
+					modeManager.currentMode,
+					state.messages,
+					state.systemPrompt,
+					state.extraSystemPrompt,
+					agentLoop.planner.currentPlan,
+				);
+				sessionId = saved.id;
+			}
+		}
+	} catch (e) {
+		console.log(`${C.yellow}[BATCH]${C.reset} failed to save session: ${(e as Error).message}`);
+	}
+
 	const lastAssistant = [...agentLoop.context.messages]
 		.reverse()
 		.find(m => m.role === MessageRole.Assistant && m.content && m.content.trim())?.content || '';
@@ -1336,12 +1408,20 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 		durationMs,
 		durationSec: Math.round(durationMs / 1000),
 		taskLogId,
+		sessionId,
 		error: thrown || agentLoop.lastTaskError || undefined,
 		lastAssistant: lastAssistant.slice(0, 8000),
 	};
 	if (opts.batchResult) writeJsonFile(opts.batchResult, result);
 
 	const tag = success ? `${C.green}SUCCESS` : `${C.red}${status.toUpperCase()}`;
+	if (sessionId) {
+		// Print it BEFORE the summary line: a cron job greps for `[BATCH] SUCCESS` and
+		// that line must stay last, or the parent job sees nothing. The id also has to
+		// reach the log — it is often the only way to recover the context later.
+		console.log(`${C.dim}[BATCH] session: ${sessionId} — continue with `
+			+ `\`code-agent --batch --session ${sessionId} "下一步…"\`${C.reset}`);
+	}
 	console.log(`\n${C.bold}[BATCH]${C.reset} ${tag}${C.reset} in ${result.durationSec}s (task log: ${taskLogId || 'n/a'})`);
 
 	agentLoop.dispose();

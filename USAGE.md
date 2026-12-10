@@ -602,6 +602,32 @@ code-agent --batch \
 
 退出码：`0` 成功 / `1` 任务失败 / `2` 用法错误 / `124` 超时；`--lock` 被占用时跳过为 `0`。
 
+#### 后台跑完的会话可以续跑（0.3.78 起）
+
+`--batch` 结束时**会同交互模式一样把会话上下文写进 `<state>/sessions/`**，并把会话 id 打进
+`--batch-result` 的 `sessionId` 字段和日志（`[BATCH] session: <id>`，打印在 `[BATCH] SUCCESS`
+/`FAILED` 之前，父任务 grep 的末行仍是状态行）。所以后台跑完之后可以基于同一份上下文追加
+提示词继续，而不是从零重来：
+
+```bash
+# 第一轮：后台跑完，记下 id（也在 --batch-result 的 sessionId 里）
+code-agent --batch --batch-result logs/r.result.json "把今天的流程跑完"
+# 输出： [BATCH] session: session_1796867726624_8ke9f3 — continue with ...
+
+# 第二轮：同一个会话 + 新提示词（上下文、工具调用记录都带过来）
+code-agent --batch --session session_1796867726624_8ke9f3 "CI 挂了，看下失败 job 继续修"
+
+# 不想记 id：接当前目录最近一次会话
+code-agent --batch --resume "接着上一步继续"
+```
+
+- 会话按**工作目录**归属：`--resume` 只取当前目录最近一次会话（`--cwd` 也会参与判定）；
+  指定 `--session <id>` 可跨目录恢复。
+- 续跑会**更新同一个 session 文件**（不新建），`--batch-result` 里返回的 `sessionId` 不变。
+- 显式 `--session <id>` 找不到时报错退出 `1`，不会静默开一个空会话。
+- 不想留会话（压测/CI 用一次性目录）：`--no-session-save` 或 `--state-dir /tmp/xxx`。
+- 同一份上下文在交互模式下用 `--resume` / `/resume <id>` 也能打开——两者共用同一个会话库。
+
 > 长任务（数小时）建议把长命令 `nohup ... &` 后台执行，再用内置 `poll` 工具
 > 周期检查；agent 在 batch 模式下同样拥有 `poll` 工具。
 
