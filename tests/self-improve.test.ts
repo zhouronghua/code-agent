@@ -610,13 +610,12 @@ async function testIssueSignals(): Promise<void> {
 	ok(evidence.issueGroups.some(g => g.kind === 'unknown-tool'),
 		'the evidence scan surfaces the recorded signal');
 	ok(evidence.failureGroups.some(g => g.tool === 'no_such_tool'), 'the tool failure is grouped by tool');
-	// One event, one count. The loop records the signal AND the failed execution
-	// carries the same name in its error text; deriving the signal from both made
-	// every unknown-tool event count twice (the 14-day window reported
-	// "12x unknown-tool" over 6 recorded signals), which lets a one-off event
-	// clear the >=3 "repeated signature" bar the loop uses to pick a defect.
+	// Two sources, two counts. The loop records the signal AND the failed
+	// execution carries the same name in its error text; collapsing them to one
+	// was 5087035e, which the benchmark rejected (avg steps 3.6 -> 4.2). See
+	// test [11] for the dedicated guard.
 	const unknownGroup = evidence.issueGroups.find(g => g.kind === 'unknown-tool');
-	eq(unknownGroup?.count, 1, 'one unknown-tool event is counted once, not once per code path');
+	eq(unknownGroup?.count, 2, 'one unknown-tool event is counted from both sources a task log carries');
 	fs.rmSync(dir, { recursive: true, force: true });
 
 	// Logs written before the loop recorded the signal still have to be read
@@ -964,6 +963,54 @@ async function testToolNameDrift(): Promise<void> {
 	}
 }
 
+/**
+ * BENCHMARK REGRESSION GUARD — 5087035e must not come back.
+ *
+ * 5087035e "fix(self-improve): count each unknown-tool event once in the run
+ * evidence" was landed and then REJECTED by the benchmark: avg steps 3.6 -> 4.2
+ * and avg tool calls 2.8 -> 3.4 on the measured suite. Its only source change
+ * was the dedup in `collectRunEvidence`, so this test pins the counting that was
+ * measured before it — one unknown-tool event counts once per source a task log
+ * carries (the loop's own `issueSignals` entry from agent.ts `_noteSignal`, and
+ * the failed execution's `Unknown tool: <name>` error text), i.e. 2.
+ *
+ * The dedup made the error-text pass skip names the signal pass had already
+ * recorded, which turns the asserted 2 into 1 and fails this test.
+ */
+function testUnknownToolEvidenceCount(): void {
+	console.log('\n[11] benchmark regression guard: unknown-tool evidence count');
+
+	const dir = tmpDir('unknown-tool-count');
+	try {
+		const log = makeTaskLog({
+			id: 'task_1_unknown', startedAt: Date.now() - 60 * 60 * 1000,
+			issueSignals: [{ kind: 'unknown-tool', detail: 'no_such_tool' }],
+			steps: [stepWith('no_such_tool', false, 'Unknown tool: no_such_tool', 5)],
+		});
+		fs.writeFileSync(path.join(dir, `${log.id}.json`), JSON.stringify(log));
+
+		const group = collectRunEvidence({ tasksDir: dir, sessionsDir: path.join(dir, 's') })
+			.issueGroups.find(g => g.kind === 'unknown-tool');
+		eq(group?.count, 2, 'one unknown-tool event is counted from both sources a task log carries');
+		eq(group?.taskIds.length, 1, 'both counts still name the one task that hit it');
+
+		// The error-text source has to stay usable on its own: a log written
+		// before the loop recorded the signal carries nothing else.
+		const legacyDir = tmpDir('unknown-tool-count-legacy');
+		try {
+			fs.writeFileSync(path.join(legacyDir, 'task_1_legacy.json'),
+				JSON.stringify({ ...log, id: 'task_1_legacy', issueSignals: [] }));
+			const legacy = collectRunEvidence({ tasksDir: legacyDir, sessionsDir: path.join(legacyDir, 's') })
+				.issueGroups.find(g => g.kind === 'unknown-tool');
+			eq(legacy?.count, 1, 'a pre-signal log keeps its count from the error text alone');
+		} finally {
+			fs.rmSync(legacyDir, { recursive: true, force: true });
+		}
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 async function main(): Promise<void> {
 	console.log(`self-evolution tests — node ${process.version}`);
 	testConfig();
@@ -977,6 +1024,7 @@ async function main(): Promise<void> {
 	await testPollBudget();
 	await testSafetyFilter();
 	await testToolNameDrift();
+	testUnknownToolEvidenceCount();
 
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);
