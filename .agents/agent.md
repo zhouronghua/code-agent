@@ -36,6 +36,50 @@ docker build -t code-agent:latest -f Dockerfile .
 docker run --rm code-agent:latest code-agent --help
 ```
 
+#### 1.3.1 安装后必须回读「用户实际能拿到的版本号」（Always Active）
+
+**安装完不是结束，「回读确认」才是结束。** 每次安装（`npm i -g ./<tgz>`）之后必须自己回归查询一遍，
+把三重证据一起贴出来，不允许只说「已安装」：
+
+```bash
+npm i -g ./zhouronghua-code-agent-<version>.tgz
+code-agent --version                    # ① 用户视角：必须是 code-agent v<version>
+sha256sum "$(npm root -g)/@zhouronghua/code-agent/build/agent-cli.js" build/agent-cli.js   # ② 两个 sha256 必须一致
+python3 -c "import json,os;print(json.load(open(os.popen('npm root -g').read().strip()+'/@zhouronghua/code-agent/package.json'))['version'])"  # ③ 安装物内版本
+```
+
+已知坑（实测）：
+
+- 全局同时存在**两个同名 bin** 的包：`@zhouronghua/code-agent`（现役）与历史遗留的 `code-agent@0.3.36`
+  （`build/agent-cli.js` 只有 150 KB，且不含新功能）。`which -a code-agent` 只指向现役包时是正常的，
+  但若用户反馈「还是老版本」，先查这两处：`ls -la $(npm root -g)` 与 `readlink -f $(which code-agent)`。
+- 多 node 版本（nvm）各有一份全局前缀，`~/.nvm/versions/node/*/bin/code-agent` 要逐个查；
+  只查当前 shell 的那份会得出错误结论。
+- 打包只跑 `npm run pack` **不会**更新全局安装；`npm run pack` 之后必须显式 `npm i -g` 并回读。
+
+### 1.3.2 打 tgz 时同时产出并推送 exe（Always Active）
+
+**每次 `npm run pack` 产出的 tgz，必须同时构建 exe 版本并一起推 JFrog**，不许只推 tgz：
+
+```bash
+bash scripts/build-portable-elf.sh                 # 产物 build/code-agent-linux-x64（静态 ELF，33 MB）
+./build/code-agent-linux-x64 --version             # 必须回显 code-agent v<version>
+
+~/.agents/skills/jfrog-upload/upload.sh --checksum <tgz> \
+  module_package/code-agent/<version>/<tgz>
+~/.agents/skills/jfrog-upload/upload.sh --checksum build/code-agent-linux-x64 \
+  module_package/code-agent/<version>/code-agent-linux-x64-<version>
+```
+
+回读确认（缺一不算完成）：
+
+1. 上传返回 `HTTP 201` + `originalChecksums.sha256` == 本地 `sha256sum`；
+2. `upload.sh --checksum` 的重新下载校验通过；
+3. 再**匿名下载 exe 并执行** `./code-agent-linux-x64 --version`，版本号必须与本次 tgz 一致。
+
+依据（2026-12-10 实测）：`module_package/code-agent/0.3.76/` 下同时有
+`zhouronghua-code-agent-0.3.76.tgz` 与 `code-agent-linux-x64-0.3.76`。
+
 ### 1.4 生成 commit 并推送
 
 1. `git status` + `git diff --stat` 检查变更
