@@ -71,6 +71,14 @@ import {
 	ProgressTracker,
 	stagnationMessage,
 } from './agentProgressGuard';
+import { join } from 'path';
+import { agentHomeDir } from './agentHome';
+import {
+	DodGuard,
+	MAX_DOD_GUARD_ROUNDS,
+	renderDodGuardMessage,
+} from './agentDodGuard';
+import { HandoffLog, renderHandoffNotice } from './agentAsyncHandoff';
 
 // Tool-result retention budgets live in `agentResultRetention.ts`
 // (RETENTION_DEFAULTS: 8000 chars total, 4000 head, 2000 tail). A head-only cut
@@ -1628,6 +1636,19 @@ export class AgentLoop {
 		// self-verification safety net for simple tasks that would otherwise
 		// declare "done" without doing any work at all.
 		let hasExecutedTool = false;
+		/**
+		 * The user's completion condition ("直到 ci pass"), enforced against EVIDENCE
+		 * instead of the model's self-report — see agentDodGuard.ts. Inert unless the
+		 * task actually made the outcome conditional on an async result.
+		 */
+		const dodGuard = new DodGuard(this._taskDescription || '');
+		/**
+		 * Where an unfinished async wait gets written down. The file is created as soon
+		 * as the guard blocks a conclusion (so a crashed/killed session still leaves a
+		 * trail), and it is only MENTIONED once the guard gives up.
+		 */
+		const dodHandoff = new HandoffLog(join(agentHomeDir(), 'handoffs'));
+		let dodHandedOff = false;
 
 		while (stepCount < this._config.maxSteps) {
 			if (token.isCancellationRequested) {
@@ -1674,6 +1695,9 @@ export class AgentLoop {
 					verificationRounds = 0;
 					consecutiveToolOnlySteps = 0;
 				}
+				// A mid-run instruction can add a completion condition ("修复之后…直到 ci pass").
+				// It applies from now on; nothing about it is inferred from the model's prose.
+				dodGuard.noteInstruction(hint.text);
 				this._context.addMessage(btwMsg);
 				this._onDidReceiveMessage.fire(btwMsg);
 			}
@@ -1943,6 +1967,56 @@ export class AgentLoop {
 				// latency-sensitive reasoning-effort approach).
 				// An empty answer is never accepted — it always gets a retry.
 				const hasAnswer = !!response.content.trim();
+				// ---- DoD guard: the user's completion condition, checked against evidence ----
+				// The generic round below asks the model to grade itself, which is exactly how
+				// "已推送并触发 CI，后续需跟进" got accepted as done three times on one Gerrit
+				// change while CI had not reached a verdict (see agentDodGuard.ts). This check
+				// reads the tool record instead: no terminal verdict → no conclusion.
+				//
+				// NOT gated on `skipSelfVerification`: that flag skips the generic round for
+				// "simple-looking" tasks, and real tasks like "修复之后更新patch并触发ci，直到ci
+				// pass" carry none of the COMPLEX_TASK_KEYWORDS — gating here would disable the
+				// guard on exactly the runs that walked away from CI.
+				if (hasAnswer && !dodHandedOff) {
+					const dod = dodGuard.evaluate();
+					if (dod && !dod.satisfied) {
+						if (!dod.exhausted) {
+							dodGuard.countRound();
+							this._noteSignal('dod-guard', `${dod.reason} (round ${dod.rounds + 1}/${MAX_DOD_GUARD_ROUNDS})`, stepCount);
+							// Persist silently (no path in the message yet): if this session dies
+							// mid-wait, the trail already exists. The same path is overwritten on
+							// later rounds, so the file never goes stale.
+							dodHandoff.record({
+								task: this._taskDescription,
+								workingDirectory: this._workingDirectory,
+								verdict: dod,
+								events: dodGuard.evidence,
+								model: this._config.model,
+							});
+							const guardMsg = createMessage(MessageRole.User, renderDodGuardMessage(dod));
+							this._context.addMessage(guardMsg);
+							this._onDidReceiveMessage.fire(guardMsg);
+							this._stepRecords.push(stepRecord);
+							stepCount++;
+							continue;
+						}
+						// Guard budget spent. Stop insisting — but hand the work over explicitly
+						// instead of letting the run report a completion it cannot prove.
+						const handoffPath = dodHandoff.record({
+							task: this._taskDescription,
+							workingDirectory: this._workingDirectory,
+							verdict: dod,
+							events: dodGuard.evidence,
+							model: this._config.model,
+						});
+						dodHandedOff = true;
+						this._noteSignal('dod-handoff', handoffPath ?? `write failed: ${dod.reason}`, stepCount);
+						if (handoffPath) {
+							// Display only: adding it to context would invite another answer turn.
+							this._onDidReceiveMessage.fire(createMessage(MessageRole.Assistant, renderHandoffNotice(handoffPath, dod)));
+						}
+					}
+				}
 				const shouldVerify = !hasAnswer || !(skipSelfVerification && hasExecutedTool);
 				// The per-conclusion budget is only refreshed by a step that did
 				// something NEW. Re-running an identical check (same call, same
@@ -2062,6 +2136,17 @@ export class AgentLoop {
 					timestamp: toolExecStart,
 				};
 				stepRecord.toolExecutions.push(execRecord);
+
+				// ---- DoD guard evidence ----
+				// Feed what actually ran and what it returned. Trigger/status detection and
+				// verdict classification live in agentDodGuard.ts (pure, unit-tested).
+				dodGuard.noteToolResult(
+					stepCount,
+					toolCall.name,
+					toolCall.arguments,
+					result.output || result.error || '',
+					result.success,
+				);
 
 				// Surface the file mutation to the human BEFORE the model-facing
 				// message goes out, so the diff card lands under the tool call it

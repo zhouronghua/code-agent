@@ -28,6 +28,14 @@ import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
 import { AgentTool, ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
 import { MAX_TOTAL_VERIFICATION_ROUNDS, STAGNATION_MIN_REPEATS } from 'vs/workbench/contrib/agent/common/agentProgressGuard';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+// The DoD guard writes its handoff under the agent home; point that at a throwaway
+// directory so the test never touches the real `~/.agents/handoffs`.
+const TEST_AGENT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'loop-regression-home-'));
+process.env.AGENT_HOME = TEST_AGENT_HOME;
 
 let passed = 0;
 let failed = 0;
@@ -251,10 +259,215 @@ ok(MAX_TOTAL_VERIFICATION_ROUNDS < 400,
 	`the run-wide ceiling (${MAX_TOTAL_VERIFICATION_ROUNDS}) is far below maxSteps, so it actually bounds the loop`);
 
 // ---------------------------------------------------------------------------
+// E. THE 377036 WALK-AWAY: "push + trigger CI + one poll saying running" then a
+//    final answer must NOT end the run while the user asked for "直到 ci pass"
+// ---------------------------------------------------------------------------
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+const PUSH_CMD = 'cd /work/ronghua.zhou/code/kurama && git commit --amend && git push --no-thin origin HEAD:refs/for/main';
+const TRIGGER_CMD = 'python3 ~/.agents/skills/dolphin-mcp/mcp.py call add_gerrit_review \'{"change_id":"377036","comments":{"/PATCHSET_LEVEL":[{"message":"ci all build"}]}}\'';
+const POLL_CMD = 'python3 ~/.agents/skills/dolphin-mcp/mcp.py call list_pipeline_runs \'{"pipeline_uuid":"p-x"}\' | grep 377036';
+
+/** Echoes a canned output per command, so the loop sees real trigger/poll evidence. */
+class CannedTool extends AgentTool {
+	readonly parameters = { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] };
+	executions: string[] = [];
+	constructor(readonly name: string, private readonly _outputs: Array<(cmd: string) => string>) {
+		super();
+	}
+	readonly description = 'canned';
+	async execute(args: Record<string, unknown>): Promise<IToolResult> {
+		const cmd = String(args.command ?? '');
+		this.executions.push(cmd);
+		for (const f of this._outputs) {
+			const out = f(cmd);
+			if (out) return { toolCallId: '', success: true, output: out };
+		}
+		return { toolCallId: '', success: true, output: 'ok' };
+	}
+}
+
+/**
+ * Replays task_1796814593078_00a5jh step-by-step: push, trigger, ONE poll that says
+ * "running", then the walk-away answer. Only after the guard has refused it does the
+ * CI finally report a verdict.
+ */
+class WalkAwayProvider implements ILLMProvider {
+	readonly name = 'walk-away';
+	calls = 0;
+	constructor(private readonly _script: Array<() => IAgentMessage>) { }
+
+	async complete(): Promise<IAgentMessage> {
+		const i = this.calls++;
+		const step = this._script[Math.min(i, this._script.length - 1)];
+		return step();
+	}
+
+	async *stream(): AsyncIterableIterator<string> { yield ''; }
+	countTokens(t: string): number { return Math.ceil((t || '').length / 4); }
+	supportsStreaming(): boolean { return false; }
+}
+
+function toolCall(id: string, name: string, args: Record<string, unknown>): IAgentMessage {
+	return createMessage(MessageRole.Assistant, '', { toolCalls: [{ id, name, arguments: args }] });
+}
+
+async function testWalkAwayIsRefused(): Promise<void> {
+	console.log('\n[loop-regression] E. "trigger CI then conclude" is refused until a verdict exists');
+
+	// NOTE: the task text carries NO COMPLEX_TASK_KEYWORD, exactly like the real one
+	// ("修复之后重新更新patch，并触发ci，直到ci pass") — the guard must still run.
+	const task = '修复之后重新更新patch，并触发ci，直到ci pass';
+
+	const script: Array<() => IAgentMessage> = [
+		() => toolCall('c1', 'run_terminal', { command: PUSH_CMD }),
+		() => toolCall('c2', 'run_terminal', { command: TRIGGER_CMD }),
+		() => toolCall('c3', 'poll', { command: POLL_CMD }),
+		// the walk-away answer, verbatim in spirit
+		() => createMessage(MessageRole.Assistant, 'ps22 已推送并触发 CI（run 4004 正在跑）。编译+测试约 40–70 分钟，超出本会话剩余时间，后续需跟进。'),
+		// after being refused: look again — this time CI has a verdict
+		() => toolCall('c4', 'poll', { command: POLL_CMD }),
+		() => createMessage(MessageRole.Assistant, 'CI 已通过（CI-Test+1），任务完成。'),
+	];
+
+	const provider = new WalkAwayProvider(script);
+	const terminal = new CannedTool('run_terminal', [
+		cmd => (cmd.includes('add_gerrit_review') ? '{"success": true, "message": "review added"}' : ''),
+		cmd => (cmd.includes('git push') ? 'remote: ps22 pushed' : ''),
+	]);
+	const poll = new CannedTool('poll', [
+		cmd => (cmd.includes('list_pipeline_runs') && pollCount++ === 0
+			? 'ps22 run iid=4004 status=running runinfo=5909975'
+			: 'ps22 run iid=4004 status=success runinfo=5909975 CI-Test+1 测试通过'),
+	]);
+	let pollCount = 0;
+
+	const registry = new ToolRegistry();
+	registry.register(terminal);
+	registry.register(poll);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 60 }),
+		provider,
+		registry,
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run(task);
+
+	const guardMessages = seen.filter(m => m.includes('DoD guard'));
+	console.log(`    provider calls: ${provider.calls}, guard messages: ${guardMessages.length}`);
+	ok(guardMessages.length >= 1, 'the conclusion was refused at least once');
+	ok(guardMessages.some(m => m.includes('直到ci pass')), 'the refusal quotes the user\'s condition');
+	ok(guardMessages.some(m => m.includes('step 3') || m.includes('step 2')), 'the refusal cites the poll that said running');
+	ok(provider.calls >= 6, `the run continued instead of ending on the walk-away answer (calls=${provider.calls})`);
+	ok(seen.some(m => m.includes('CI-Test+1')), 'the loop only settled after a real verdict');
+	eq(signals(agent).filter(s => s === 'dod-guard').length, 1, 'the refusal is recorded as one issue signal');
+
+	// The handoff is persisted as soon as the conclusion is refused (silently — the model is
+	// not told about it until the guard gives up), so a killed session still leaves a trail.
+	const handoffDir = path.join(TEST_AGENT_HOME, 'handoffs');
+	const files = fs.existsSync(handoffDir) ? fs.readdirSync(handoffDir) : [];
+	ok(files.length >= 1, 'a handoff file was written on the first refusal');
+	if (files.length > 0) {
+		const md = fs.readFileSync(path.join(handoffDir, files[0]), 'utf8');
+		ok(md.includes('未完成的异步任务'), 'it uses the handoff format');
+		ok(md.includes('4004') && md.includes('5909975'),
+			'it carries the run identifiers lifted from the evidence');
+		ok(md.includes('直到ci pass'), 'it records the condition that was not met');
+	}
+
+	agent.dispose();
+}
+
+/** Control: the same walk-away WITHOUT a "until pass" condition is still accepted. */
+async function testWalkAwayAcceptedWhenNotConditional(): Promise<void> {
+	console.log('\n[loop-regression] F. without a completion condition the guard stays inert');
+
+	const provider = new WalkAwayProvider([
+		() => toolCall('c1', 'run_terminal', { command: PUSH_CMD }),
+		() => toolCall('c2', 'poll', { command: POLL_CMD }),
+		() => createMessage(MessageRole.Assistant, '已推送，CI 在跑，就到这里。'),
+	]);
+	let n = 0;
+	const terminal = new CannedTool('run_terminal', [cmd => (cmd.includes('git push') ? 'remote: ps22 pushed' : '')]);
+	const poll = new CannedTool('poll', [() => (n++ === 0 ? 'ps22 run iid=4004 status=running' : 'ok')]);
+
+	const registry = new ToolRegistry();
+	registry.register(terminal);
+	registry.register(poll);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 60 }),
+		provider,
+		registry,
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('把 377036 的 patch 推一下，看看 ci 状态');
+
+	console.log(`    provider calls: ${provider.calls}, guard messages: ${seen.filter(m => m.includes('DoD guard')).length}`);
+	eq(seen.filter(m => m.includes('DoD guard')).length, 0, 'no refusal: this task never asked to wait for a pass');
+	ok(provider.calls <= 4, `the ordinary task still concludes promptly (calls=${provider.calls})`);
+
+	agent.dispose();
+}
+
+/** The guard must not hang forever: after N refusals it hands off and lets the run end. */
+async function testGuardGivesUpWithHandoff(): Promise<void> {
+	console.log('\n[loop-regression] G. after N refusals the guard hands off instead of looping');
+
+	const provider = new WalkAwayProvider([
+		() => toolCall('c1', 'run_terminal', { command: PUSH_CMD }),
+		() => toolCall('c2', 'poll', { command: POLL_CMD }),
+		// then: always the same walk-away answer, never looking again
+		() => createMessage(MessageRole.Assistant, '已推送并触发 CI，后续需跟进。'),
+	]);
+	const terminal = new CannedTool('run_terminal', [cmd => (cmd.includes('git push') ? 'remote: ps22 pushed' : '')]);
+	const poll = new CannedTool('poll', [() => 'ps22 run iid=4004 status=running runinfo=5909975']);
+
+	const registry = new ToolRegistry();
+	registry.register(terminal);
+	registry.register(poll);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 60 }),
+		provider,
+		registry,
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('修复之后重新更新patch，并触发ci，直到ci pass');
+
+	const kinds = signals(agent);
+	console.log(`    provider calls: ${provider.calls}, signals: ${JSON.stringify(kinds)}`);
+	ok(kinds.filter(k => k === 'dod-guard').length >= 1, 'the guard refused the conclusion');
+	ok(kinds.includes('dod-handoff'), 'after the budget it recorded a handoff instead of silently accepting');
+	ok(seen.some(m => m.includes('接手清单')), 'the human is told where the handoff went');
+	ok(provider.calls <= 12, `the run terminated instead of pushing back forever (calls=${provider.calls})`);
+
+	agent.dispose();
+}
+
+// ---------------------------------------------------------------------------
 (async () => {
 	await testPingPong();
 	await testSameCallLoop();
 	await testRealWorkNotStopped();
+	await testWalkAwayIsRefused();
+	await testWalkAwayAcceptedWhenNotConditional();
+	await testGuardGivesUpWithHandoff();
+
+	try { fs.rmSync(TEST_AGENT_HOME, { recursive: true, force: true }); } catch { /* best effort */ }
 
 	console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);
 	process.exit(failed === 0 ? 0 : 1);

@@ -258,6 +258,8 @@ export interface IIssueSignal {
 		| 'model-fallback'         // the primary model timed out and the 保底 model took over
 		| 'verification-round'     // a self-verification round had to be injected
 		| 'verification-cap'       // the run-wide verification ceiling was reached
+		| 'dod-guard'              // a conclusion was refused: the user's async completion condition was unproven
+		| 'dod-handoff'            // the guard gave up and wrote a handoff file for the next session
 		| 'stagnation'             // the same action kept returning an identical result
 		| 'unknown-tool';          // the model called a tool that does not exist
 	readonly detail?: string;
