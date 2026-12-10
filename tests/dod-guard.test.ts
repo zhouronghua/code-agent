@@ -36,8 +36,13 @@ import {
 	MAX_DOD_GUARD_ROUNDS,
 	classifyAsyncVerdict,
 	detectDodCommitments,
+	latestPendingWait,
 	renderDodGuardMessage,
+	renderPendingWaitMessage,
 } from 'vs/workbench/contrib/agent/common/agentDodGuard';
+
+/** Mirrors agent.ts MAX_ASYNC_WAIT_ROUNDS (kept local: it is a loop constant). */
+const MAX_ASYNC_WAIT_ROUNDS = 3;
 import {
 	HandoffLog,
 	extractAsyncHandles,
@@ -176,6 +181,49 @@ console.log('\n[dod-guard] stale verdicts are ignored');
 	g.noteToolResult(3, 'edit_file', { path: 'a.cpp' }, 'written', true);
 	const v = g.evaluate();
 	ok(!!v && !v.satisfied, 'editing code after a pass invalidates that pass');
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Async wait: pending observations block a conclusion (§ below)
+// ---------------------------------------------------------------------------
+console.log('\n[dod-guard] pending async wait is an observation, not an outcome');
+
+{
+	// The exact text the poll tool now emits when its wait budget runs out.
+	const EXHAUSTED = '⏳ Still running — NOT a failure, just the end of this call\'s wait budget.\n' +
+		'No attempt saw the target finish or die: 2 attempt(s) in ~570s (this call was capped at 600s; ' +
+		'the requested poll budget was 7930s).\n' +
+		'poll_budget_exhausted: call poll again to keep waiting — nothing here says the target terminated.';
+	eq(classifyAsyncVerdict(EXHAUSTED), 'pending', 'the new "still running" wording classifies as pending');
+	eq(classifyAsyncVerdict('❌ Stopped: poll budget exhausted after 2 attempt(s)'), 'pending',
+		'the OLD wording still classifies as pending (logs and older prompts)');
+
+	const g = new DodGuard(REAL_TASK);
+	g.noteToolResult(5, 'poll', { command: POLL_CMD }, EXHAUSTED, false);
+	const pending = latestPendingWait(g.evidence);
+	ok(!!pending, 'a pending observation is reported');
+	eq(pending?.step, 5, 'it points at the poll that saw it');
+
+	g.noteToolResult(9, 'poll', { command: POLL_CMD }, POLL_CI_PASSED, false);
+	eq(latestPendingWait(g.evidence), undefined, 'a terminal verdict clears it');
+
+	const g2 = new DodGuard(REAL_TASK);
+	g2.noteToolResult(3, 'poll', { command: POLL_CMD }, POLL_RUNNING, false);
+	eq(latestPendingWait(g2.evidence), undefined,
+		'a one-shot status check is a REPORT, not a wait — it must not block a conclusion');
+
+	const g3 = new DodGuard(REAL_TASK);
+	g3.noteToolResult(3, 'poll', { command: POLL_CMD, max_attempts: 6 }, POLL_RUNNING, false);
+	eq(latestPendingWait(g3.evidence)?.step, 3, 'a poll that MEANT to wait counts as pending');
+	g3.noteToolResult(7, 'run_terminal', { command: PUSH_CMD }, 'pushed ps23', true);
+	eq(latestPendingWait(g3.evidence), undefined,
+		'a new push makes the old observation stale — we are now waiting for something else');
+
+	const msg = renderPendingWaitMessage(pending!, 1, MAX_ASYNC_WAIT_ROUNDS);
+	ok(msg.includes('仍在运行'), 'the message says the target is still running');
+	ok(msg.includes('poll_budget_exhausted') || msg.includes('继续 poll'), 'it tells the model to keep polling');
+	ok(msg.includes('job') && msg.includes('30 分钟'), 'it suggests a finer grain and the larger per-call wait');
+	ok(msg.includes('没有任何证据'), 'it states the epistemic reason, not a rule number');
 }
 
 // ---------------------------------------------------------------------------

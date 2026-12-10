@@ -631,6 +631,24 @@ code-agent --batch --resume "接着上一步继续"
 > 长任务（数小时）建议把长命令 `nohup ... &` 后台执行，再用内置 `poll` 工具
 > 周期检查；agent 在 batch 模式下同样拥有 `poll` 工具。
 
+#### `poll` 的等待上限（0.3.79 起）
+
+单次 `poll` 调用最多等 **30 分钟**（`agent.poll_max_total_minutes`，可调），不再受
+`task_timeout`（默认 10 分钟）的连带限制。之前 10 分钟的上限会让真实的 CI 等待中途被打断：
+
+```
+⏳ Still running — NOT a failure, just the end of this call's wait budget.
+No attempt saw the target finish or die: 2 attempt(s) in ~570s ...
+poll_budget_exhausted: call poll again to keep waiting
+```
+
+- 这行是**观察**，不是错误：没有任何一次查询看到目标"终结/死掉"，所以 agent 不允许据此收尾
+  （最多驳回 3 次，之后才放行），必须继续 poll 或拿到终态。
+- 想一次等更久：把 `initial_delay` / `max_delay` / `max_attempts` 调大；单次调用受
+  `poll_max_total_minutes` 限制。
+- 想更快拿到结论：查**更细的粒度**（job 级状态 / 单用例结果），而不是整条 run 的汇总 status
+  —— 汇总会被其它平台的超时 job 拖住（实测单轮 11 小时，目标 job 1.5–3 小时就有结论）。
+
 定时任务示例（本机为 UTC，`0 18 * * *` = 北京时间 02:00）：
 
 ```cron

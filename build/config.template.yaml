@@ -63,7 +63,13 @@ agent:
                         # Pin to a fixed value (e.g. top_k: 1 with temperature: 0)
                         # for reproducible benchmark runs.
   step_timeout: 120000    # 2 min (reasoning models need more time for tool execution)
-  task_timeout: 600000     # 10 min
+  task_timeout: 600000     # 10 min — ceiling for ONE tool call
+  # Longest a single `poll` call may wait, in minutes (default 30).
+  # `poll` is the only tool whose job is waiting; the 10-min task_timeout above
+  # used to cap it too, which turned every real CI wait into
+  # "poll budget exhausted after 2 attempt(s)" mid-build. Keep it >= the slowest
+  # thing you actually wait for (a kurama CI build alone is ~50 min).
+  # poll_max_total_minutes: 30
   # Stale todo-list reminder. `todo_write` is otherwise a write-only channel: the
   # model states a plan once and the checklist silently rots, so the progress line
   # in the terminal keeps claiming a step is "in progress" long after it finished.

@@ -542,6 +542,49 @@ async function testAskModeNotAffected(): Promise<void> {
 	agent.dispose();
 }
 
+/** A pending async observation must block the conclusion until a verdict exists. */
+async function testPendingWaitBlocksConclusion(): Promise<void> {
+	console.log('\n[loop-regression] K. "poll budget exhausted" is a wait, not an outcome');
+
+	const EXHAUSTED = '⏳ Still running — NOT a failure, just the end of this call\'s wait budget.\n' +
+		'No attempt saw the target finish or die: 2 attempt(s) in ~570s (this call was capped at 600s).\n' +
+		'poll_budget_exhausted: call poll again to keep waiting — nothing here says the target terminated.';
+
+	const provider = new WalkAwayProvider([
+		() => toolCall('c1', 'poll', { command: 'python3 /tmp/ci_watch.py', max_attempts: 2, initial_delay: 290 }),
+		// the walk-away that the old "❌ Stopped" wording invited
+		() => createMessage(MessageRole.Assistant, '## 最终交付总结（验证完毕）\n\npatch 已推送，CI 在跑，本轮到此结束。'),
+		() => toolCall('c2', 'poll', { command: 'python3 /tmp/ci_watch.py' }),
+		() => createMessage(MessageRole.Assistant, '已完成：CI-Test+1，目标 job 全绿。'),
+	]);
+	let n = 0;
+	const poll = new CannedTool('poll', [() => (n++ === 0 ? EXHAUSTED : 'ps26 run iid=4020 status=success CI-Test+1 测试通过')]);
+
+	const registry = new ToolRegistry();
+	registry.register(poll);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 40 }),
+		provider,
+		registry,
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('盯一下 CI，跑完告诉我');
+
+	const nudges = seen.filter(m => m.includes('Async wait guard'));
+	console.log(`    provider calls: ${provider.calls}, async-wait nudges: ${nudges.length}`);
+	eq(nudges.length, 1, 'the pending observation blocked the conclusion exactly once');
+	ok(nudges[0]?.includes('仍在运行'), 'the nudge says the target is still running');
+	ok(signals(agent).includes('async-wait-guard'), 'the refusal is recorded in the task log');
+	ok(seen.some(m => m.includes('CI-Test+1')), 'the run continued until a real verdict arrived');
+
+	agent.dispose();
+}
+
 /** The guard must not hang forever: after N refusals it hands off and lets the run end. */
 async function testGuardGivesUpWithHandoff(): Promise<void> {
 	console.log('\n[loop-regression] G. after N refusals the guard hands off instead of looping');
@@ -592,6 +635,7 @@ async function testGuardGivesUpWithHandoff(): Promise<void> {
 	await testPromiseOnlyAnswerIsRefused();
 	await testGenuineCompletionAccepted();
 	await testAskModeNotAffected();
+	await testPendingWaitBlocksConclusion();
 
 	try { fs.rmSync(TEST_AGENT_HOME, { recursive: true, force: true }); } catch { /* best effort */ }
 

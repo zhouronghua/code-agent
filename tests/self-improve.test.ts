@@ -708,15 +708,25 @@ async function testPollBudget(): Promise<void> {
 		'a single attempt still covers its command timeout');
 
 	// The declared budget must extend the generic step timeout, and must stay
-	// inside the agent's configured task budget even for an absurd request.
+	// inside the POLL ceiling (poll_max_total_minutes) — not the 10-min
+	// task_timeout, which is what used to cut real CI waits in half:
+	// "poll budget exhausted after 2 attempt(s)" mid-build (kurama 377036).
 	const tool = new PollTool(new ScriptedTerminalService([0], 1), '/tmp');
-	const cfg = { stepTimeout: 60000, taskTimeout: 600000 } as IAgentConfig;
+	const cfg = { stepTimeout: 60000, taskTimeout: 600000, pollMaxTotalMs: 1800000 } as IAgentConfig;
 	ok(tool.timeoutFor({}, cfg)! > cfg.stepTimeout,
 		`the default poll budget extends past the 60s step timeout (${tool.timeoutFor({}, cfg)}ms)`);
+	ok(tool.timeoutFor({}, cfg)! > cfg.taskTimeout,
+		`the default poll budget extends past the 10-min task timeout too (${tool.timeoutFor({}, cfg)}ms)`);
 	eq(
 		tool.timeoutFor({ max_attempts: 60, initial_delay: 240, max_delay: 300, command_timeout: 180000 }, cfg),
-		cfg.taskTimeout,
-		'an absurd poll budget is still bounded by the task budget');
+		cfg.pollMaxTotalMs,
+		'an absurd poll budget is bounded by poll_max_total_minutes');
+	// Back-compat: a caller that does not set pollMaxTotalMs still gets the old ceiling.
+	eq(
+		tool.timeoutFor({ max_attempts: 60, initial_delay: 240, max_delay: 300, command_timeout: 180000 },
+			{ stepTimeout: 60000, taskTimeout: 600000 } as IAgentConfig),
+		600000,
+		'without pollMaxTotalMs the task budget is still the ceiling');
 	eq(tool.timeoutFor({ max_attempts: 1, command_timeout: 100 }, cfg), cfg.stepTimeout,
 		'a poll that needs less than the step timeout still gets the step timeout');
 

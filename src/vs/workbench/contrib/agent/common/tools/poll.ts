@@ -125,10 +125,21 @@ export class PollTool extends AgentTool {
 	 * config) is shorter than any real CI wait, so being killed by it is a
 	 * guaranteed failure rather than a safety net. Declare the loop's own
 	 * worst case instead — never shorter than the step timeout, never longer than
-	 * the agent's configured task budget.
+	 * the poll ceiling (`pollMaxTotalMs`, 30 min by default).
+	 *
+	 * The ceiling used to be `max(stepTimeout, taskTimeout)` = 10 min, which is what
+	 * turned any real CI wait into "poll budget exhausted after 2 attempt(s)": a
+	 * poll asking `max_attempts=3, initial_delay=290` needs 580s of sleep alone, so
+	 * a 10-min call could never honour it. Polling is the one tool whose entire job
+	 * is waiting, so it gets a ceiling of its own.
 	 */
 	override timeoutFor(args: Record<string, unknown>, config: IAgentConfig): number {
-		const outerBound = Math.max(config.stepTimeout, config.taskTimeout);
+		// Hand-built configs (tests, embedders, older callers) may not carry
+		// pollMaxTotalMs; fall back to the old ceiling instead of computing NaN.
+		const pollCeiling = Number.isFinite(config.pollMaxTotalMs) && config.pollMaxTotalMs > 0
+			? config.pollMaxTotalMs
+			: config.taskTimeout;
+		const outerBound = Math.max(config.stepTimeout, config.taskTimeout, pollCeiling);
 		return Math.min(Math.max(pollBudgetMs(args), config.stepTimeout), outerBound);
 	}
 
@@ -149,8 +160,9 @@ export class PollTool extends AgentTool {
 		// signature). Keep our own deadline just inside it so the poll reports
 		// what it saw instead of being killed silently.
 		const budgetMs = (args._timeoutMs as number) || 0;
+		const startedAt = Date.now();
 		const deadline = budgetMs > 0
-			? Date.now() + Math.max(0, budgetMs - pollDeadlineMarginMs(budgetMs))
+			? startedAt + Math.max(0, budgetMs - pollDeadlineMarginMs(budgetMs))
 			: Number.POSITIVE_INFINITY;
 
 		if (maxAttempts < 1) {
@@ -173,12 +185,25 @@ export class PollTool extends AgentTool {
 
 			// Out of budget: report the attempts we have rather than let the
 			// harness timeout reject the whole call with no output at all.
+			//
+			// This is NOT a failure of the query: every attempt that ran answered
+			// "not yet". Saying "❌ Stopped" made the model read it as an error and
+			// write its final summary while the pipeline was still building (seen on
+			// kurama 377036: "poll budget exhausted after 2 attempt(s)" immediately
+			// followed by 最终交付总结). So it is reported as a pending observation
+			// with an explicit next step, and the marker lets the agent loop refuse a
+			// conclusion while the target has neither finished nor died.
 			const remainingMs = deadline - Date.now();
 			if (remainingMs <= 0) {
+				const waited = Math.round((Date.now() - startedAt) / 1000);
 				allOutputs.push(
-					`❌ Stopped: poll budget exhausted after ${attempt} attempt(s) — the agent's ` +
-					`task budget (${budgetMs}ms) is smaller than the requested poll budget ` +
-					`(${pollBudgetMs(args)}ms). Re-run poll to keep waiting.`
+					`⏳ Still running — NOT a failure, just the end of this call's wait budget.\n` +
+					`No attempt saw the target finish or die: ${attempt} attempt(s) in ~${waited}s ` +
+					`(this call was capped at ${Math.round(budgetMs / 1000)}s; the requested poll budget ` +
+					`was ${Math.round(pollBudgetMs(args) / 1000)}s).\n` +
+					`poll_budget_exhausted: call poll again to keep waiting — nothing here says the ` +
+					`target terminated. Raise \`initial_delay\`/\`max_delay\` (and \`max_attempts\`) so one call ` +
+					`waits longer instead of returning this often.`
 				);
 				return this.failure(toolCallId, allOutputs.join('\n\n'));
 			}

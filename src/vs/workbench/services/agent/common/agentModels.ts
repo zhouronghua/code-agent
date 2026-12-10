@@ -173,6 +173,16 @@ export interface IAgentConfig {
 	stepTimeout: number;
 	taskTimeout: number;
 	/**
+	 * Longest a SINGLE `poll` call may wait (ms), independent of `taskTimeout`.
+	 *
+	 * `taskTimeout` is the ceiling for one tool call, and it is what silently capped
+	 * CI waits: a poll asking for `max_attempts=3, initial_delay=290` was cut off
+	 * after ~2 attempts with "poll budget exhausted", and the run then concluded
+	 * while the pipeline was still building. Polling is the one tool whose whole job
+	 * is to wait, so it gets its own (larger) ceiling.
+	 */
+	pollMaxTotalMs: number;
+	/**
 	 * Completed steps allowed between `todo_write` calls before the agent is
 	 * reminded to reconcile an open checklist (0/undefined = feature off).
 	 *
@@ -261,6 +271,7 @@ export interface IIssueSignal {
 		| 'dod-guard'              // a conclusion was refused: the user's async completion condition was unproven
 		| 'dod-handoff'            // the guard gave up and wrote a handoff file for the next session
 		| 'promise-guard'          // a conclusion was refused: the answer only promised the next step
+		| 'async-wait-guard'       // a conclusion was refused: the async target was still running
 		| 'stagnation'             // the same action kept returning an identical result
 		| 'unknown-tool';          // the model called a tool that does not exist
 	readonly detail?: string;
@@ -310,6 +321,10 @@ export const DEFAULT_AGENT_CONFIG: IAgentConfig = {
 	topK: 0,  // 0 = provider default (not sent); set >0 to pin top_k for reproducible benchmarks
 	stepTimeout: 300000,  // 5 minutes - allow tools with custom timeouts to complete
 	taskTimeout: 3600000,  // 1 hour
+	// One poll call may wait up to 30 min: a kurama CI build alone is ~50 min and the
+	// target job's verdict lands 1.5-3 h in, so a 10-min ceiling only produces
+	// "budget exhausted" noise mid-wait.
+	pollMaxTotalMs: 1800000,
 };
 
 export function createMessage(

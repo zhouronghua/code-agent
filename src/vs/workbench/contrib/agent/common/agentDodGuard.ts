@@ -96,7 +96,7 @@ const FAILURE_MARKERS: readonly RegExp[] = [
 	/\bstatus\s*=\s*failed\b/i,
 ];
 const PENDING_MARKERS: readonly RegExp[] = [
-	/poll budget exhausted/i,
+	/poll[ _]budget[ _]exhausted/i,
 	/"status"\s*:\s*"(?:running|pending|queued)"/i,
 	/\bstatus\s*=\s*(?:running|pending|queued)\b/i,
 	/测试开始执行/,
@@ -123,6 +123,13 @@ export interface IAsyncEvent {
 	/** Short human-readable command/output excerpt (single line, bounded). */
 	readonly summary: string;
 	readonly verdict?: AsyncVerdict;
+	/**
+	 * True when this observation came from a call that MEANT to wait (a poll with
+	 * `max_attempts > 1`, or one whose wait budget ran out). A single one-shot
+	 * status check is a status report, not a wait: blocking that would punish
+	 * "看一眼 CI 状态" tasks.
+	 */
+	readonly waitIntent?: boolean;
 }
 
 /** Why the guard did or did not accept the conclusion. */
@@ -278,12 +285,14 @@ export class DodGuard {
 		}
 		if (isStatus && (success || isPoll)) {
 			const verdict = classifyAsyncVerdict(out);
+			const attempts = Number((args || {}).max_attempts);
 			this.events.push({
 				step,
 				kind: 'status',
 				tool: name,
 				summary: oneLine(out.trim() || text),
 				verdict,
+				waitIntent: isPoll && ((Number.isFinite(attempts) && attempts > 1) || /poll[ _]budget[ _]exhausted/i.test(out)),
 			});
 		}
 	}
@@ -335,6 +344,45 @@ export class DodGuard {
 		}
 		return undefined;
 	}
+}
+
+/**
+ * The most recent async observation, IF it says the target is still running.
+ *
+ * Used by the agent loop to refuse a conclusion while we know neither outcome:
+ * "poll budget exhausted" and "status=running" are both *pending*, and a run that
+ * walks away from a pending target reports a completion nobody can verify. The
+ * escape is evidence — a later observation that shows success/failure (the target
+ * finished or died) clears this.
+ */
+export function latestPendingWait(events: readonly IAsyncEvent[]): IAsyncEvent | undefined {
+	let lastStatus: IAsyncEvent | undefined;
+	for (let i = events.length - 1; i >= 0; i--) {
+		if (events[i].kind === 'status') { lastStatus = events[i]; break; }
+	}
+	if (!lastStatus || lastStatus.verdict !== 'pending') return undefined;
+	// Only a call that meant to wait can be "still waiting": a one-shot check is a
+	// status report and must not block a conclusion.
+	if (!lastStatus.waitIntent) return undefined;
+	// A trigger/push after that observation means the run moved on to a new attempt,
+	// so the old "running" no longer describes what we are waiting for.
+	let lastTriggerAt = -1;
+	for (const e of events) if (e.kind === 'trigger' || e.kind === 'mutation') lastTriggerAt = Math.max(lastTriggerAt, e.step);
+	if (lastStatus.step < lastTriggerAt) return undefined;
+	return lastStatus;
+}
+
+/** The instruction injected instead of concluding while the target is still running. */
+export function renderPendingWaitMessage(pending: IAsyncEvent, round: number, maxRounds: number): string {
+	return [
+		`[Async wait guard ${round}/${maxRounds}] 你最近一次状态查询（step ${pending.step} \`${pending.tool}\`）显示目标**仍在运行**：`,
+		`  ${pending.summary}`,
+		'这里没有任何证据表明它已经终结（通过/失败）或已经死掉，所以现在收尾等于报告一个无法核实的完成。',
+		'下一步：',
+		'1. 继续 poll（单次可等更久：调大 `initial_delay`/`max_delay`/`max_attempts`；一次调用最多可等 30 分钟）；',
+		'2. 想缩短等待就查更细的粒度（job 级状态、单用例结果），而不是查整条 run 的汇总 status；',
+		'3. 只有你拿到终态（通过 → 收尾；失败 → 修复重推），或者确认那端确实死了/被取消，才允许结束。',
+	].join('\n');
 }
 
 const REASON_FACTS: Record<DodReason, string> = {

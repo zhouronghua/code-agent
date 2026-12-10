@@ -119,6 +119,7 @@ interface ConfigFile {
 		top_k?: number;
 		step_timeout?: number;
 		task_timeout?: number;
+		poll_max_total_minutes?: number;
 		todo_reminder_interval?: number;
 		todo_reminder_max_chars?: number;
 	};
@@ -233,6 +234,7 @@ function parseYaml(text: string): ConfigFile {
 			else if (k === 'top_k') result.agent.top_k = parseInt(val, 10);
 			else if (k === 'step_timeout') result.agent.step_timeout = parseInt(val, 10);
 			else if (k === 'task_timeout') result.agent.task_timeout = parseInt(val, 10);
+			else if (k === 'poll_max_total_minutes') result.agent.poll_max_total_minutes = parseInt(val, 10);
 			continue;
 		}
 
@@ -503,12 +505,22 @@ function profileToAgentConfig(profile: ConfigProfile, agent: ConfigFile['agent']
 		topK: profile.top_k ?? agent?.top_k ?? DEFAULT_AGENT_CONFIG.topK,
 		stepTimeout: agent?.step_timeout || DEFAULT_AGENT_CONFIG.stepTimeout,
 		taskTimeout: agent?.task_timeout || DEFAULT_AGENT_CONFIG.taskTimeout,
+		pollMaxTotalMs: minutesToMs(agent?.poll_max_total_minutes, DEFAULT_AGENT_CONFIG.pollMaxTotalMs),
 		// Left undefined when config.yaml stays silent: AgentLoop then applies
 		// DEFAULT_TODO_REMINDER_CONFIG. The default lives in the reminder module so
 		// there is exactly one place to change it.
 		todoReminderInterval: agent?.todo_reminder_interval,
 		todoReminderMaxChars: agent?.todo_reminder_max_chars,
 	};
+}
+
+/**
+ * `poll_max_total_minutes: N` -> ms. Missing/<=0 keeps the built-in default, so an
+ * older config.yaml keeps working and 0 cannot mean "no limit" by accident.
+ */
+function minutesToMs(minutes: number | undefined, fallback: number): number {
+	if (!minutes || minutes <= 0) return fallback;
+	return minutes * 60_000;
 }
 
 /** Minimum token budget that must remain available for input after reserving the completion budget. */
@@ -649,6 +661,7 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		topK: profile?.top_k ?? fileConfig.agent?.top_k ?? DEFAULT_AGENT_CONFIG.topK,
 		stepTimeout: fileConfig.agent?.step_timeout || DEFAULT_AGENT_CONFIG.stepTimeout,
 		taskTimeout: fileConfig.agent?.task_timeout || DEFAULT_AGENT_CONFIG.taskTimeout,
+		pollMaxTotalMs: minutesToMs(fileConfig.agent?.poll_max_total_minutes, DEFAULT_AGENT_CONFIG.pollMaxTotalMs),
 	};
 
 	const skillsDirs = dedupeByRealPath((fileConfig.skills || defaultDirs('skills')).map(resolveHomePath));

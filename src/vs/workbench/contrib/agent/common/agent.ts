@@ -76,7 +76,9 @@ import { agentHomeDir } from './agentHome';
 import {
 	DodGuard,
 	MAX_DOD_GUARD_ROUNDS,
+	latestPendingWait,
 	renderDodGuardMessage,
+	renderPendingWaitMessage,
 } from './agentDodGuard';
 import { HandoffLog, renderHandoffNotice } from './agentAsyncHandoff';
 import {
@@ -89,6 +91,9 @@ import {
 // (RETENTION_DEFAULTS: 8000 chars total, 4000 head, 2000 tail). A head-only cut
 // used to live here, but it kept the least useful part of the outputs that
 // matter most — see `_truncateToolResult`.
+
+/** How many times the run may be pushed back for concluding while a target is running. */
+const MAX_ASYNC_WAIT_ROUNDS = 3;
 
 // Maximum consecutive steps that produce only tool calls with no text content.
 // If the agent calls tools repeatedly without any reasoning text for this many
@@ -1660,6 +1665,16 @@ export class AgentLoop {
 		 * turn into an infinite loop.
 		 */
 		let promiseRounds = 0;
+		/**
+		 * Push-backs spent on "the async target is still running" conclusions.
+		 *
+		 * `poll` used to answer "❌ Stopped: poll budget exhausted after 2 attempt(s)",
+		 * which reads as an error, so the model wrote its final summary while CI was
+		 * still building (kurama 377036, twice). A pending observation is not an
+		 * error and not an outcome: unless something says the target finished or died,
+		 * concluding is a claim nobody can verify.
+		 */
+		let asyncWaitRounds = 0;
 
 		while (stepCount < this._config.maxSteps) {
 			if (token.isCancellationRequested) {
@@ -2026,6 +2041,24 @@ export class AgentLoop {
 							// Display only: adding it to context would invite another answer turn.
 							this._onDidReceiveMessage.fire(createMessage(MessageRole.Assistant, renderHandoffNotice(handoffPath, dod)));
 						}
+					}
+				}
+				// ---- Async wait guard: never conclude while the target is still running ----
+				// Evidence-only: the last status observation said "running". Nothing about that
+				// observation says the target finished or died, so the completion cannot be
+				// verified. Bounded, and cleared the moment a terminal verdict arrives (or a new
+				// push makes the old observation stale) — see latestPendingWait().
+				if (hasAnswer && asyncWaitRounds < MAX_ASYNC_WAIT_ROUNDS) {
+					const pending = latestPendingWait(dodGuard.evidence);
+					if (pending) {
+						asyncWaitRounds++;
+						this._noteSignal('async-wait-guard', `${asyncWaitRounds}/${MAX_ASYNC_WAIT_ROUNDS} step ${pending.step} ${pending.tool}`, stepCount);
+						const waitMsg = createMessage(MessageRole.User, renderPendingWaitMessage(pending, asyncWaitRounds, MAX_ASYNC_WAIT_ROUNDS));
+						this._context.addMessage(waitMsg);
+						this._onDidReceiveMessage.fire(waitMsg);
+						this._stepRecords.push(stepRecord);
+						stepCount++;
+						continue;
 					}
 				}
 				// ---- Promise guard: an answer that only PLANS the next step ----
