@@ -42,8 +42,8 @@ export function pollDeadlineMarginMs(budgetMs: number): number {
 
 /** Default first wait (s) — the ladder starts at 1 minute. */
 const DEFAULT_INITIAL_DELAY_S = 60;
-/** Default cap on the ladder (s): 1, 2, 4, 8, 16, 32 minutes. */
-const DEFAULT_MAX_DELAY_S = 1800;
+/** Default cap on the ladder (s): exactly 32 minutes, so the ladder is 1/2/4/8/16/32. */
+const DEFAULT_MAX_DELAY_S = 1920;
 
 /**
  * The wait between attempts, in seconds: `initial, 2×initial, 4×initial, …` capped
@@ -145,7 +145,7 @@ export class PollTool extends AgentTool {
 			},
 			max_delay: {
 				type: 'number',
-				description: 'Optional CEILING on the doubling interval in seconds (default: 1800). ' +
+				description: 'Optional CEILING on the doubling interval in seconds (default: 1920 = 32 min). ' +
 					'Do NOT set it equal to initial_delay — that would flatten the ladder into a ' +
 					'fixed interval; leave it out unless you need a smaller/larger ceiling.',
 			},

@@ -645,7 +645,7 @@ poll_budget_exhausted: call poll again to keep waiting
 - 这行是**观察**，不是错误：没有任何一次查询看到目标"终结/死掉"，所以 agent 不允许据此收尾
   （最多驳回 3 次，之后才放行），必须继续 poll 或拿到终态。
 - **等待间隔是递增的**：`initial_delay`（默认 60s）起，每次翻倍 —— 1 → 2 → 4 → 8 → 16 → 32 分钟，
-  由 `max_delay`（默认 1800s = 32 分钟）封顶，`max_attempts` 决定查几次。
+  由 `max_delay`（默认 1920s = 32 分钟）封顶，`max_attempts` 决定查几次。
   **不要**写 `max_delay: 300` 这种等于 `initial_delay` 的值：那会把间隔变成固定 5 分钟，
   失去递增（历史 1500+ 次调用全是这种写法，所以"exponential backoff"一次都没生效；新版即使这么写
   也会被纠正成递增并在输出里提示）。想等更久就只调 `initial_delay`，或干脆省略 `max_delay`。

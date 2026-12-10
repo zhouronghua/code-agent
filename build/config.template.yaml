@@ -66,7 +66,7 @@ agent:
   task_timeout: 600000     # 10 min — ceiling for ONE tool call
   # Longest a single `poll` call may wait, in minutes (default 30).
   # Inside that budget the waits DOUBLE: 1, 2, 4, 8, 16, 32 minutes
-  # (`poll` initial_delay 60s, max_delay 1800s). Don't pass max_delay equal to
+  # (`poll` initial_delay 60s, max_delay 1920s = 32 min). Don't pass max_delay equal to
   # initial_delay -- that flattens the ladder into a fixed interval.
   # `poll` is the only tool whose job is waiting; the 10-min task_timeout above
   # used to cap it too, which turned every real CI wait into

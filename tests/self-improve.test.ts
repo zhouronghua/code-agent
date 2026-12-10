@@ -738,9 +738,9 @@ async function testPollBudget(): Promise<void> {
 	// The LADDER: 1, 2, 4, 8, 16, 32 minutes. Every recorded poll call passed
 	// max_delay <= initial_delay (180/180, 300/300, 60/60 …), so the advertised
 	// exponential growth never happened once — these assertions pin the doubling.
-	eq(pollDelaySequence({}, 7).join(','), '60,120,240,480,960,1800,1800',
-		'defaults wait 1, 2, 4, 8, 16, 32, 32 minutes');
-	eq(pollDelaySequence({ initial_delay: 300, max_delay: 300 }, 4).join(','), '300,600,1200,1800',
+	eq(pollDelaySequence({}, 7).join(','), '60,120,240,480,960,1920,1920',
+		'defaults wait exactly 1, 2, 4, 8, 16, 32, 32 minutes');
+	eq(pollDelaySequence({ initial_delay: 300, max_delay: 300 }, 4).join(','), '300,600,1200,1920',
 		'a max_delay equal to initial_delay no longer flattens the ladder');
 	eq(pollDelaySequence({ initial_delay: 420, max_delay: 120 }, 3).join(','), '420,840,1680',
 		'a max_delay BELOW initial_delay is treated as "no cap", not as a flat interval');
