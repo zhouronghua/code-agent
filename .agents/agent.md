@@ -73,26 +73,38 @@ python3 -c "import json,os;print(json.load(open(os.popen('npm root -g').read().s
 
 ### 1.3.2 打 tgz 时同时产出并推送 exe（Always Active）
 
-**每次 `npm run pack` 产出的 tgz，必须同时构建 exe 版本并一起推 JFrog**，不许只推 tgz：
+**每次 `npm run pack` 产出的 tgz，必须同时构建 exe 版本并一起推 JFrog**，不许只推 tgz。
+
+**落点与命名以既有目录为准，不要新造路径**（先回读一次再上传）：
+
+```
+cross_build_tool/code-agent/code-agent-<version>-linux-x64          # exe
+cross_build_tool/code-agent/zhouronghua-code-agent-<version>.tgz    # tgz
+```
 
 ```bash
+curl -s "http://artifact.enflame.cn/artifactory/api/storage/cross_build_tool/code-agent" \
+  | python3 -c "import json,sys;[print(c['uri']) for c in json.load(sys.stdin)['children']]"
+
 bash scripts/build-portable-elf.sh                 # 产物 build/code-agent-linux-x64（静态 ELF，33 MB）
 ./build/code-agent-linux-x64 --version             # 必须回显 code-agent v<version>
 
-~/.agents/skills/jfrog-upload/upload.sh --checksum <tgz> \
-  module_package/code-agent/<version>/<tgz>
+~/.agents/skills/jfrog-upload/upload.sh --checksum ./zhouronghua-code-agent-<version>.tgz \
+  cross_build_tool/code-agent/zhouronghua-code-agent-<version>.tgz
 ~/.agents/skills/jfrog-upload/upload.sh --checksum build/code-agent-linux-x64 \
-  module_package/code-agent/<version>/code-agent-linux-x64-<version>
+  cross_build_tool/code-agent/code-agent-<version>-linux-x64
 ```
 
 回读确认（缺一不算完成）：
 
 1. 上传返回 `HTTP 201` + `originalChecksums.sha256` == 本地 `sha256sum`；
 2. `upload.sh --checksum` 的重新下载校验通过；
-3. 再**匿名下载 exe 并执行** `./code-agent-linux-x64 --version`，版本号必须与本次 tgz 一致。
+3. 再**匿名下载 exe 并执行** `./code-agent-<version>-linux-x64 --version`，版本号必须与本次 tgz 一致。
 
-依据（2026-12-10 实测）：`module_package/code-agent/0.3.76/` 下同时有
-`zhouronghua-code-agent-0.3.76.tgz` 与 `code-agent-linux-x64-0.3.76`。
+**历史坑（实测）**：0.3.75 / 0.3.76 一度被推到自造的 `module_package/code-agent/<version>/`
+目录，导致
+`cross_build_tool/code-agent/` 下的最新 exe 长期停在 0.3.74，用户按老链接取到的永远是旧版本。
+发现版本断档时按上面的目录列表逐版核对并回填（0.3.75 由提交 `e174315` 用 worktree 重建补齐）。
 
 ### 1.4 生成 commit 并推送
 
