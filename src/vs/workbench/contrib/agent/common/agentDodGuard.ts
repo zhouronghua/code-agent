@@ -379,7 +379,8 @@ export function renderPendingWaitMessage(pending: IAsyncEvent, round: number, ma
 		`  ${pending.summary}`,
 		'这里没有任何证据表明它已经终结（通过/失败）或已经死掉，所以现在收尾等于报告一个无法核实的完成。',
 		'下一步：',
-		'1. 继续 poll（单次可等更久：调大 `initial_delay`/`max_delay`/`max_attempts`；一次调用最多可等 30 分钟）；',
+		'1. 继续 poll：默认等待是**递增**的 1→2→4→8→16→32 分钟（`initial_delay` 60s 起，`max_delay` 1800s 封顶，' +
+		'`max_attempts` 决定查几次）；**不要**把 `max_delay` 设成和 `initial_delay` 相等，那会把间隔变成固定值；',
 		'2. 想缩短等待就查更细的粒度（job 级状态、单用例结果），而不是查整条 run 的汇总 status；',
 		'3. 只有你拿到终态（通过 → 收尾；失败 → 修复重推），或者确认那端确实死了/被取消，才允许结束。',
 	].join('\n');

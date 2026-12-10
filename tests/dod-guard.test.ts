@@ -222,7 +222,10 @@ console.log('\n[dod-guard] pending async wait is an observation, not an outcome'
 	const msg = renderPendingWaitMessage(pending!, 1, MAX_ASYNC_WAIT_ROUNDS);
 	ok(msg.includes('仍在运行'), 'the message says the target is still running');
 	ok(msg.includes('poll_budget_exhausted') || msg.includes('继续 poll'), 'it tells the model to keep polling');
-	ok(msg.includes('job') && msg.includes('30 分钟'), 'it suggests a finer grain and the larger per-call wait');
+	ok(msg.includes('job') && msg.includes('1→2→4→8→16→32'),
+		'it suggests a finer grain and spells out the doubling wait ladder');
+	ok(msg.includes('max_delay') && msg.includes('固定值'),
+		'it warns that max_delay == initial_delay would flatten the ladder');
 	ok(msg.includes('没有任何证据'), 'it states the epistemic reason, not a rule number');
 }
 

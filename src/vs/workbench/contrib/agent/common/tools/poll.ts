@@ -40,6 +40,52 @@ export function pollDeadlineMarginMs(budgetMs: number): number {
 	);
 }
 
+/** Default first wait (s) — the ladder starts at 1 minute. */
+const DEFAULT_INITIAL_DELAY_S = 60;
+/** Default cap on the ladder (s): 1, 2, 4, 8, 16, 32 minutes. */
+const DEFAULT_MAX_DELAY_S = 1800;
+
+/**
+ * The wait between attempts, in seconds: `initial, 2×initial, 4×initial, …` capped
+ * at `max_delay`.
+ *
+ * WHY THIS IS A SEPARATE EXPORT. The tool always claimed exponential backoff, but
+ * every poll call in the task logs passed `max_delay == initial_delay` (180/180,
+ * 300/300, 60/60, … — 100% of ~1500 recorded calls), so the real behaviour was a
+ * FIXED interval and the promised 1→2→4→8→16→32 ladder never happened once. A
+ * `max_delay` at or below `initial_delay` therefore no longer means "flat": it
+ * means "no cap given", and the ladder grows to the default ceiling instead.
+ */
+export function pollDelaySequence(
+	args: Record<string, unknown>,
+	count: number,
+): number[] {
+	const initial = positiveOr((args.initial_delay as number), DEFAULT_INITIAL_DELAY_S);
+	const requestedMax = positiveOr((args.max_delay as number), DEFAULT_MAX_DELAY_S);
+	// A cap that cannot express growth is not a cap: fall back to the default ladder
+	// ceiling (32 min), so doubling survives instead of silently going flat.
+	const cap = requestedMax <= initial
+		? Math.max(DEFAULT_MAX_DELAY_S, initial)
+		: requestedMax;
+	const out: number[] = [];
+	for (let i = 0; i < count; i++) {
+		out.push(Math.min(initial * Math.pow(2, i), cap));
+	}
+	return out;
+}
+
+/** True when the caller passed a max_delay that would have flattened the ladder. */
+export function isFlatteningMaxDelay(args: Record<string, unknown>): boolean {
+	const initial = positiveOr((args.initial_delay as number), DEFAULT_INITIAL_DELAY_S);
+	const requestedMax = positiveOr((args.max_delay as number), DEFAULT_MAX_DELAY_S);
+	return requestedMax <= initial;
+}
+
+function positiveOr(value: unknown, fallback: number): number {
+	const n = Number(value);
+	return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 /**
  * Worst-case wall clock (ms) one poll call with these arguments can occupy its caller.
  *
@@ -50,16 +96,13 @@ export function pollDeadlineMarginMs(budgetMs: number): number {
  */
 export function pollBudgetMs(args: Record<string, unknown>): number {
 	const maxAttempts = Math.max(1, (args.max_attempts as number) || 30);
-	const initialDelay = (args.initial_delay as number) || 2;
-	const maxDelay = (args.max_delay as number) || 60;
 	const commandTimeout = (args.command_timeout as number) || 30000;
+	const delays = pollDelaySequence(args, Math.max(0, maxAttempts - 1));
 
 	let total = maxAttempts * POLL_ATTEMPT_OVERHEAD_MS;
 	for (let i = 0; i < maxAttempts; i++) {
 		total += commandTimeout;
-		if (i < maxAttempts - 1) {
-			total += Math.min(initialDelay * Math.pow(2, i), maxDelay) * 1000;
-		}
+		if (i < delays.length) total += delays[i] * 1000;
 	}
 	return total;
 }
@@ -67,11 +110,13 @@ export function pollBudgetMs(args: Record<string, unknown>): number {
 export class PollTool extends AgentTool {
 	readonly name = 'poll';
 	readonly description =
-		`Poll a shell command at intervals with exponential backoff until a success condition is met. ` +
+		`Poll a shell command until a success condition is met. ` +
 		`Use for waiting on async external tasks: CI pipelines, containers, background jobs, file readiness. ` +
 		`The check command should exit 0 for success, or match success_pattern for text-based success. ` +
-		`Delay grows exponentially (initial_delay → max_delay), never exceeding max_delay. ` +
-		`Example: poll(command="curl -s http://svc/status", success_pattern="READY", max_attempts=10)`;
+		`The wait DOUBLES between attempts — 1, 2, 4, 8, 16, 32 minutes with the defaults — so a long wait ` +
+		`costs few checks instead of hammering the service. Pass only \`initial_delay\` (seconds, default 60); ` +
+		`\`max_delay\` is an optional ceiling on the doubling (default 1800s = 32 min), NOT the interval. ` +
+		`Example: poll(command="curl -s http://svc/status", success_pattern="READY", initial_delay=60, max_attempts=12)`;
 	readonly parameters = {
 		type: 'object',
 		properties: {
@@ -95,11 +140,14 @@ export class PollTool extends AgentTool {
 			},
 			initial_delay: {
 				type: 'number',
-				description: 'Delay in seconds before the first retry. Default: 2.',
+				description: 'Seconds before the FIRST retry (default: 60). The wait then doubles: ' +
+					'60 → 120 → 240 → 480 → 960 → 1800…',
 			},
 			max_delay: {
 				type: 'number',
-				description: 'Maximum delay in seconds between attempts. Default: 60.',
+				description: 'Optional CEILING on the doubling interval in seconds (default: 1800). ' +
+					'Do NOT set it equal to initial_delay — that would flatten the ladder into a ' +
+					'fixed interval; leave it out unless you need a smaller/larger ceiling.',
 			},
 			cwd: {
 				type: 'string',
@@ -148,8 +196,8 @@ export class PollTool extends AgentTool {
 		const command = args.command as string;
 		const successPattern = args.success_pattern as string | undefined;
 		const maxAttempts = (args.max_attempts as number) || 30;
-		const initialDelay = (args.initial_delay as number) || 2;
-		const maxDelay = (args.max_delay as number) || 60;
+		// One source of truth for the wait ladder (1, 2, 4, 8, 16, 32 min by default).
+		const delays = pollDelaySequence(args, Math.max(0, maxAttempts - 1));
 		const cwd = (args.cwd as string) || this._defaultCwd;
 		const commandTimeout = (args.command_timeout as number) || 30000;
 
@@ -175,6 +223,17 @@ export class PollTool extends AgentTool {
 		}
 
 		const allOutputs: string[] = [];
+
+		// Teach the ladder when the caller almost flattened it. 100% of the recorded
+		// poll calls passed max_delay <= initial_delay (180/180, 300/300, 60/60…), so
+		// the advertised 1/2/4/8/16/32 minute growth never once happened in practice.
+		if (isFlatteningMaxDelay(args) && delays.length > 1) {
+			allOutputs.push(
+				`ℹ️ max_delay (${String(args.max_delay)}s) ≤ initial_delay (${String(args.initial_delay)}s) would make the ` +
+				`interval FIXED; using the doubling ladder instead: ${delays.slice(0, 5).join('s, ')}s… ` +
+				`(omit max_delay to get 60/120/240/480/960/1800s).`
+			);
+		}
 
 		for (let attempt = 0; attempt < maxAttempts; attempt++) {
 			// Check for abort signal before each attempt
@@ -202,8 +261,9 @@ export class PollTool extends AgentTool {
 					`(this call was capped at ${Math.round(budgetMs / 1000)}s; the requested poll budget ` +
 					`was ${Math.round(pollBudgetMs(args) / 1000)}s).\n` +
 					`poll_budget_exhausted: call poll again to keep waiting — nothing here says the ` +
-					`target terminated. Raise \`initial_delay\`/\`max_delay\` (and \`max_attempts\`) so one call ` +
-					`waits longer instead of returning this often.`
+					`target terminated. Wait ladder used: ${delays.slice(0, 6).join('s, ')}s… ` +
+					`(1/2/4/8/16/32 min). Raise \`max_attempts\` for more checks, or raise \`initial_delay\` ` +
+					`to shift the whole ladder later.`
 				);
 				return this.failure(toolCallId, allOutputs.join('\n\n'));
 			}
@@ -242,12 +302,16 @@ export class PollTool extends AgentTool {
 					return this.failure(toolCallId, allOutputs.join('\n\n'));
 				}
 
-				// Exponential backoff: initialDelay * 2^attempt, capped at maxDelay
-				const delay = Math.min(initialDelay * Math.pow(2, attempt), maxDelay);
+				// Doubling wait: initial, 2×initial, 4×initial, … capped by max_delay.
+				const delay = delays[attempt] ?? delays[delays.length - 1] ?? 60;
 				const delayMs = delay * 1000;
+				const nextLabel = delay >= 60
+					? `${Math.round(delay / 60 * 10) / 10}min`
+					: `${delay}s`;
 
 				allOutputs.push(
-					`⏳ Waiting ${delay}s before next poll (attempt ${attempt + 2}/${maxAttempts})...`
+					`⏳ Waiting ${nextLabel} (${delay}s) before next poll (attempt ${attempt + 2}/${maxAttempts}; ` +
+					`ladder ${delays.slice(0, 6).join('/')}s)…`
 				);
 
 				// Never sleep past the deadline: wake up and let the top-of-loop
@@ -259,7 +323,7 @@ export class PollTool extends AgentTool {
 		// All attempts exhausted
 		allOutputs.push(
 			`❌ Failed: condition not met after ${maxAttempts} attempts ` +
-			`(total wait ~${this._totalWaitTime(initialDelay, maxDelay, maxAttempts)}s)`
+			`(total wait ~${delays.reduce((a, b) => a + b, 0)}s)`
 		);
 		return this.failure(toolCallId, allOutputs.join('\n\n'));
 	}
@@ -339,14 +403,4 @@ export class PollTool extends AgentTool {
 		});
 	}
 
-	/**
-	 * Calculate approximate total wait time for the failure message.
-	 */
-	private _totalWaitTime(initial: number, max: number, attempts: number): number {
-		let total = 0;
-		for (let i = 0; i < attempts - 1; i++) {
-			total += Math.min(initial * Math.pow(2, i), max);
-		}
-		return total;
-	}
 }

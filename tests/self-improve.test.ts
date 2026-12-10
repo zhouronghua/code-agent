@@ -42,7 +42,12 @@ import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
 import { ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
 import { MockedAgentTool } from 'vs/workbench/contrib/agent/common/agentToolMock';
-import { PollTool, pollBudgetMs } from 'vs/workbench/contrib/agent/common/tools/poll';
+import {
+	PollTool,
+	isFlatteningMaxDelay,
+	pollBudgetMs,
+	pollDelaySequence,
+} from 'vs/workbench/contrib/agent/common/tools/poll';
 import { RunTerminalTool } from 'vs/workbench/contrib/agent/common/tools/runTerminal';
 import { ITerminalInstance, ITerminalService } from 'vs/workbench/contrib/terminal/browser/terminal';
 import { Emitter } from 'vs/base/common/event';
@@ -729,6 +734,23 @@ async function testPollBudget(): Promise<void> {
 		'without pollMaxTotalMs the task budget is still the ceiling');
 	eq(tool.timeoutFor({ max_attempts: 1, command_timeout: 100 }, cfg), cfg.stepTimeout,
 		'a poll that needs less than the step timeout still gets the step timeout');
+
+	// The LADDER: 1, 2, 4, 8, 16, 32 minutes. Every recorded poll call passed
+	// max_delay <= initial_delay (180/180, 300/300, 60/60 …), so the advertised
+	// exponential growth never happened once — these assertions pin the doubling.
+	eq(pollDelaySequence({}, 7).join(','), '60,120,240,480,960,1800,1800',
+		'defaults wait 1, 2, 4, 8, 16, 32, 32 minutes');
+	eq(pollDelaySequence({ initial_delay: 300, max_delay: 300 }, 4).join(','), '300,600,1200,1800',
+		'a max_delay equal to initial_delay no longer flattens the ladder');
+	eq(pollDelaySequence({ initial_delay: 420, max_delay: 120 }, 3).join(','), '420,840,1680',
+		'a max_delay BELOW initial_delay is treated as "no cap", not as a flat interval');
+	eq(pollDelaySequence({ initial_delay: 60, max_delay: 240 }, 4).join(','), '60,120,240,240',
+		'a real ceiling is still respected (60 → 120 → 240 → 240)');
+	eq(isFlatteningMaxDelay({ initial_delay: 180, max_delay: 180 }), true,
+		'the flat-interval case is detected so the output can teach the ladder');
+	eq(isFlatteningMaxDelay({ initial_delay: 60 }), false, 'omitting max_delay is not flattening');
+	ok(pollBudgetMs({}) >= pollDelaySequence({}, 5).reduce((a, b) => a + b, 0) * 1000,
+		'the declared budget covers the whole ladder, not a fixed 60s interval');
 
 	// Behavioural: with a step timeout of 500ms, a poll that legitimately needs
 	// ~3s must still complete. Waiting is the tool's whole purpose; the generic
