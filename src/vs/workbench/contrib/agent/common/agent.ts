@@ -79,6 +79,11 @@ import {
 	renderDodGuardMessage,
 } from './agentDodGuard';
 import { HandoffLog, renderHandoffNotice } from './agentAsyncHandoff';
+import {
+	MAX_PROMISE_ROUNDS,
+	detectPendingCommitment,
+	renderContinueMessage,
+} from './agentPromiseGuard';
 
 // Tool-result retention budgets live in `agentResultRetention.ts`
 // (RETENTION_DEFAULTS: 8000 chars total, 4000 head, 2000 tail). A head-only cut
@@ -1649,6 +1654,12 @@ export class AgentLoop {
 		 */
 		const dodHandoff = new HandoffLog(join(agentHomeDir(), 'handoffs'));
 		let dodHandedOff = false;
+		/**
+		 * Push-backs spent on promise-only answers ("我打算继续做的…").
+		 * Bounded per run: a model that keeps promising instead of acting must not
+		 * turn into an infinite loop.
+		 */
+		let promiseRounds = 0;
 
 		while (stepCount < this._config.maxSteps) {
 			if (token.isCancellationRequested) {
@@ -2015,6 +2026,29 @@ export class AgentLoop {
 							// Display only: adding it to context would invite another answer turn.
 							this._onDidReceiveMessage.fire(createMessage(MessageRole.Assistant, renderHandoffNotice(handoffPath, dod)));
 						}
+					}
+				}
+				// ---- Promise guard: an answer that only PLANS the next step ----
+				// "我打算继续做的（无需你确认就往下走）" + no tool call = the turn ended with
+				// the plan unexecuted and the host printed "Task completed". The generic round
+				// below cannot catch it: it is skipped for tasks without COMPLEX_TASK_KEYWORDS,
+				// which is exactly the shape of the run that exposed this
+				// (task_1796866733827_7w2fh7). See agentPromiseGuard.ts.
+				//
+				// Agent mode only: Ask is read-only Q&A (describing future work there is
+				// legitimate), and Plan mode never reaches this loop — run() generates the
+				// plan and _executePlanCore flips the mode to Agent first.
+				if (hasAnswer && this._modeManager.currentMode === AgentMode.Agent) {
+					const pending = detectPendingCommitment(response.content);
+					if (pending && promiseRounds < MAX_PROMISE_ROUNDS) {
+						promiseRounds++;
+						this._noteSignal('promise-guard', `${promiseRounds}/${MAX_PROMISE_ROUNDS} ${pending.phrase}`, stepCount);
+						const continueMsg = createMessage(MessageRole.User, renderContinueMessage(pending, promiseRounds));
+						this._context.addMessage(continueMsg);
+						this._onDidReceiveMessage.fire(continueMsg);
+						this._stepRecords.push(stepRecord);
+						stepCount++;
+						continue;
 					}
 				}
 				const shouldVerify = !hasAnswer || !(skipSelfVerification && hasExecutedTool);

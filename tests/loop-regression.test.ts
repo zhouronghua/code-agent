@@ -419,6 +419,129 @@ async function testWalkAwayAcceptedWhenNotConditional(): Promise<void> {
 	agent.dispose();
 }
 
+/**
+ * The exact failure this guard was written for: the model closes with a plan and
+ * no tool call, so the loop must NOT treat it as the final answer.
+ *
+ * Reproduced from task_1796866733827_7w2fh7 (kurama caps 4.3, 14 steps): the last
+ * step said 「我打算继续做的（无需你确认就往下走）」 and the host printed
+ * "--- Task completed ---" while all three planned steps stayed unexecuted.
+ */
+async function testPromiseOnlyAnswerIsRefused(): Promise<void> {
+	console.log('\n[loop-regression] H. a plan-only conclusion is pushed back, not accepted');
+
+	const REAL_PLAN = '## CI 现状\n\n- ps26 已推送，run 4020 正在跑；\n\n' +
+		'### 我打算继续做的（无需你确认就往下走）\n\n' +
+		'1. 本地复现 hardsigmoid 与 tl_range_num_stages；\n' +
+		'2. 按规格给 tl_range 接上 cp.async.*；\n' +
+		'3. 每修一项就本地验证 → 推 patch → ci all build，直到 GCU500 全绿。';
+
+	const provider = new WalkAwayProvider([
+		() => toolCall('c1', 'run_terminal', { command: 'grep -rn "efvm.gemm" llvm/lib/Target/EFVM' }),
+		// the walk-away: a plan with no tool call
+		() => createMessage(MessageRole.Assistant, REAL_PLAN),
+		// after being pushed back: act
+		() => toolCall('c2', 'run_terminal', { command: 'python -m pytest test_core.py -k hardsigmoid' }),
+		() => createMessage(MessageRole.Assistant, '已完成：hardsigmoid 与 tl_range 两个用例本地通过，patch 已推送。'),
+	]);
+	const tool = new CannedTool('run_terminal', [() => 'ok']);
+
+	const registry = new ToolRegistry();
+	registry.register(tool);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 60 }),
+		provider,
+		registry,
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	// NOTE: no COMPLEX_TASK_KEYWORDS here — that is what made skipSelfVerification
+	// true in the real run, so the generic verification round never fired.
+	await agent.run('其他测试先试着用c++的case试探一下新的topscc需要用什么接口，确认一下当前应该怎么用新的接口接上这些case');
+
+	const nudge = seen.filter(m => m.includes('Promise guard'));
+	console.log(`    provider calls: ${provider.calls}, promise nudges: ${nudge.length}`);
+	eq(nudge.length, 1, 'the plan-only answer was refused exactly once');
+	ok(nudge[0]?.includes('无需你确认就往下走'), 'the nudge quotes the model\'s own promise');
+	ok(tool.executions.length >= 2, `the run went back to work instead of ending (tool calls=${tool.executions.length})`);
+	ok(signals(agent).includes('promise-guard'), 'the refusal is recorded in the task log');
+
+	agent.dispose();
+}
+
+/** Control: a genuine completion is still accepted immediately. */
+async function testGenuineCompletionAccepted(): Promise<void> {
+	console.log('\n[loop-regression] I. a genuine completion is still accepted');
+
+	const provider = new WalkAwayProvider([
+		() => toolCall('c1', 'run_terminal', { command: 'python -m pytest -q' }),
+		() => createMessage(MessageRole.Assistant, '已完成：全部 24 个用例通过（24 passed），无需继续。'),
+	]);
+	const tool = new CannedTool('run_terminal', [() => '24 passed']);
+
+	const registry = new ToolRegistry();
+	registry.register(tool);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 60 }),
+		provider,
+		registry,
+		new AgentModeManager(),
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('把用例跑一遍');
+
+	eq(seen.filter(m => m.includes('Promise guard')).length, 0, 'no push-back for a real completion');
+	ok(provider.calls <= 3, `the run ended promptly (calls=${provider.calls})`);
+
+	agent.dispose();
+}
+
+/**
+ * Ask mode is a read-only Q&A: describing future work there is legitimate, so the
+ * promise guard must stay out of it.
+ *
+ * (Plan mode needs no separate case: `run()` produces the plan and then executes it
+ * through `_executePlanCore`, which switches the mode to Agent before the ReAct loop
+ * runs — so a plan-mode answer is never judged by this guard.)
+ */
+async function testAskModeNotAffected(): Promise<void> {
+	console.log('\n[loop-regression] J. ask mode may describe future work');
+
+	const provider = new WalkAwayProvider([
+		() => createMessage(MessageRole.Assistant, '这两个接口的关系是…（说明）。接下来我会先复现 hardsigmoid，再改 tl_range。'),
+	]);
+
+	const registry = new ToolRegistry();
+	registry.register(new CannedTool('run_terminal', [() => 'ok']));
+	const modes = new AgentModeManager();
+	modes.switchMode('ask' as never);
+	const agent = new AgentLoop(
+		makeConfig({ maxSteps: 20 }),
+		provider,
+		registry,
+		modes,
+		new AgentCheckpointManager({} as never),
+		'/tmp',
+	);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('这两个接口是什么关系？');
+
+	eq(seen.filter(m => m.includes('Promise guard')).length, 0, 'ask mode is untouched by the promise guard');
+	ok(provider.calls <= 3, `ask mode still answers on its own (calls=${provider.calls})`);
+
+	agent.dispose();
+}
+
 /** The guard must not hang forever: after N refusals it hands off and lets the run end. */
 async function testGuardGivesUpWithHandoff(): Promise<void> {
 	console.log('\n[loop-regression] G. after N refusals the guard hands off instead of looping');
@@ -466,6 +589,9 @@ async function testGuardGivesUpWithHandoff(): Promise<void> {
 	await testWalkAwayIsRefused();
 	await testWalkAwayAcceptedWhenNotConditional();
 	await testGuardGivesUpWithHandoff();
+	await testPromiseOnlyAnswerIsRefused();
+	await testGenuineCompletionAccepted();
+	await testAskModeNotAffected();
 
 	try { fs.rmSync(TEST_AGENT_HOME, { recursive: true, force: true }); } catch { /* best effort */ }
 

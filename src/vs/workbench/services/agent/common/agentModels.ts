@@ -260,6 +260,7 @@ export interface IIssueSignal {
 		| 'verification-cap'       // the run-wide verification ceiling was reached
 		| 'dod-guard'              // a conclusion was refused: the user's async completion condition was unproven
 		| 'dod-handoff'            // the guard gave up and wrote a handoff file for the next session
+		| 'promise-guard'          // a conclusion was refused: the answer only promised the next step
 		| 'stagnation'             // the same action kept returning an identical result
 		| 'unknown-tool';          // the model called a tool that does not exist
 	readonly detail?: string;
