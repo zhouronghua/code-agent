@@ -46,6 +46,13 @@ export interface IFileMatch {
 export interface ISearchComplete {
 	results: IFileMatch[];
 	limitHit?: boolean;
+	/**
+	 * Diagnostics of a PARTIAL search: the results are real but do not cover
+	 * every path (ripgrep exit 2 — an unreadable directory, a path that does not
+	 * exist). A consumer that shows results to a model must say so, because the
+	 * model cannot otherwise tell "the text is absent" from "I could not look".
+	 */
+	incomplete?: string;
 }
 
 export interface ISearchService {

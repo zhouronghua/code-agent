@@ -5,6 +5,7 @@
 
 import { URI } from 'vs/base/common/uri';
 import { ISearchService, ITextQuery, QueryType } from 'vs/workbench/services/search/common/search';
+import { appendPartialNote, isSearchRunError, truncationNote } from 'vs/workbench/services/search/common/ripgrepRun';
 import { IToolResult } from 'vs/workbench/services/agent/common/agentModels';
 import { AgentTool } from '../agentTools';
 
@@ -71,8 +72,10 @@ export class SearchTextTool extends AgentTool {
 				contentPattern: {
 					pattern,
 					isRegExp: true,
-					isCaseSensitive: false,
-					isWordMatch: false,
+					// Case sensitivity and whole-word matching are ripgrep's defaults
+					// (case-sensitive, substring). They used to be set here as
+					// `false`/`false` although nothing carried them to the command, so
+					// leaving them unset keeps the behaviour the tool always had.
 				},
 				folderQueries: [{ folder: folderUri }],
 				maxResults,
@@ -94,13 +97,30 @@ export class SearchTextTool extends AgentTool {
 				}
 			}
 
+			// A partial search (ripgrep exit 2) still has real matches: the model
+			// must see them AND be told which paths could not be searched. Saying
+			// "No matches found" here would be a wrong conclusion, and showing the
+			// matches without the note would hide the hole.
+			const note = results.incomplete;
+			// A page cut by max_results is not the whole answer either.
+			const capNote = results.limitHit ? truncationNote(maxResults) : undefined;
 			if (lines.length === 0) {
-				return this.success(toolCallId, `No matches found for pattern: ${pattern}`);
+				const empty = `No matches found for pattern: ${pattern}`;
+				return this.success(toolCallId, appendPartialNote(capNote ? `${empty}\n\n${capNote}` : empty, note));
 			}
 
 			const header = `Found ${lines.length} match(es) for "${pattern}"`;
-			return this.success(toolCallId, `${header}\n${lines.join('\n')}`);
+			const body = capNote ? `${header}\n${lines.join('\n')}\n\n${capNote}` : `${header}\n${lines.join('\n')}`;
+			return this.success(toolCallId, appendPartialNote(body, note));
 		} catch (err) {
+			if (signal?.aborted) {
+				return this.failure(toolCallId, 'Tool execution cancelled by user');
+			}
+			// A classified failure (missing rg, rejected pattern, unusable run) is
+			// already actionable; anything else keeps the old message shape.
+			if (isSearchRunError(err)) {
+				return this.failure(toolCallId, `Search failed: ${err.message}`);
+			}
 			return this.failure(toolCallId, `Search failed: ${(err as Error).message}`);
 		}
 	}
