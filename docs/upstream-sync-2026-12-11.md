@@ -133,6 +133,10 @@ codex 的机制是"向进程组发信号 + 宽限期 + 升级 SIGKILL"（它用�
   `upstream-sync-2026-11-30.md` 第 4 项的排空退出策略一致）。
 - **组长退出不等于组空了**：`exit` 只清除"组已消失"（`kill(-pid, 0)` → ESRCH）时的
   升级定时器；后台孙进程仍会被补刀。
+- **CLI 退出时排空**：`detached` 让子进程进入**自己的会话**，也就收不到终端发给 CLI
+  前台组的 SIGINT——Ctrl-C 会"取消"CLI 却留下命令。因此仍在运行的命令登记在模块级
+  `LIVE_COMMANDS` 里，`process.once('exit')`（同步，覆盖 `process.exit(130)` 与批次模式）
+  调用 `killTrackedCommandTrees()` 对整组 SIGKILL。
 - 已退出的子进程不再被 signal（避免 pid 被回收后误杀），`dispose()` 幂等。
 - Windows 没有这种进程组语义，退回 `child.kill()`。
 
@@ -142,7 +146,7 @@ codex 的机制是"向进程组发信号 + 宽限期 + 升级 SIGKILL"（它用�
 测试（"SIGTERM alone does not stop a TERM-ignoring descendant"）第一次就是在这里失败的；
 现在在 `createTerminal()` 开头把 `killGraceMs` 捕获成常量。
 
-**验证**：`tests/terminal-tree-kill.test.ts`（14 项，全部只 spawn 本机 sh/sleep）：
+**验证**：`tests/terminal-tree-kill.test.ts`（18 项，全部只 spawn 本机 sh/sleep）：
 
 | 用例 | 断言 |
 |------|------|
@@ -151,6 +155,7 @@ codex 的机制是"向进程组发信号 + 宽限期 + 升级 SIGKILL"（它用�
 | TERM 免疫后代 | 120 ms（< 宽限期）仍活着 → 800 ms（> 宽限期）已被 SIGKILL；`alive()` 把僵尸（`/proc/pid/stat` 状态 `Z`）视为已死——僵尸不能运行、不能占端口 |
 | `run_terminal` 超时 | 仍返回 `[Command timed out…]`，且超时命令的后代不再写 marker |
 | `/cancel` | 返回 cancelled，且被取消命令的后代不再写 marker |
+| CLI 退出（Ctrl-C 路径） | `killTrackedCommandTrees()` 后进程树消失，它排的 `marker` 不再出现（detached 后没有终端 SIGINT 兜底） |
 
 **旧实现下的失败证据**（`git checkout` 换回改动前的 `nodeTerminalService.ts`）：
 
@@ -200,5 +205,5 @@ TESTS FAILED: 10 passed, 4 failed
 | `src/vs/workbench/contrib/agent/common/tools/searchText.ts` | 改 | 部分结果/截断提示、带类型失败、去掉死参数 |
 | `vs-core/node-runtime/nodeTerminalService.ts` | 改 | 进程组终止 + SIGKILL 升级 + 宽限期 |
 | `tests/search-partial.test.ts` | 新增 | 75 项（含真实 rg） |
-| `tests/terminal-tree-kill.test.ts` | 新增 | 14 项（真实进程树） |
+| `tests/terminal-tree-kill.test.ts` | 新增 | 18 项（真实进程树 + 退出钩子） |
 | `package.json` | 改 | `test:search` / `test:terminal-tree` 接入 `npm test` |
