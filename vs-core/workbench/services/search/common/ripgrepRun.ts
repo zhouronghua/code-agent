@@ -37,6 +37,13 @@
  *
  *  This module is pure: it never spawns anything, so the exit semantics and the
  *  parsing are unit-testable without ripgrep, a device or a network.
+ *
+ *  FILE LISTING (`search_files`) — ported from deepseek-harness
+ *  `packages/fs/tool-fs-search/src/glob.ts` (the `glob` tool's `rg --files`
+ *  argv). `fileSearch` used `find -name`, which cannot express `**` and never
+ *  matches a `/` inside the pattern, so the patterns the tool advertises
+ *  (`**\/*.ts`, `src/**\/test_*.py`) matched nothing at all. See
+ *  {@link buildFileSearchArgs}.
  *--------------------------------------------------------------------------------------------*/
 
 /** Cooperative wall-clock budget for one search (ms). */
@@ -135,6 +142,78 @@ export function buildTextSearchArgs(input: ITextSearchArgsInput): string[] {
 	args.push(input.pattern);
 	for (const folder of input.folders) args.push(folder);
 	return args;
+}
+
+/** Options for {@link buildFileSearchArgs}. */
+export interface IFileSearchArgsInput {
+	/** Glob the model asked for, e.g. `**\/*.ts`. Passed verbatim as `--glob=`. */
+	pattern: string;
+	/**
+	 * True when the caller named the directory explicitly (the tool's `path`
+	 * argument) instead of defaulting to the workspace root.
+	 *
+	 * An explicit target is searched even when it is gitignored: asking for
+	 * `node_modules/react` and getting "no files" would be the same false
+	 * negative this module exists to remove. The default root keeps ripgrep's
+	 * ignore rules so `node_modules` cannot flood every listing.
+	 */
+	explicitPath?: boolean;
+}
+
+/**
+ * Build the `rg --files` argv vector for one file listing.
+ *
+ * WHY NOT `find -name`. `find -name` matches a BASENAME against a shell glob:
+ * it has no `**`, and it never matches a `/` inside the pattern. The patterns
+ * this tool advertises (`**\/*.ts`, `src/**\/test_*.py`) therefore matched
+ * NOTHING, and `search_files` answered "No files found" — a wrong conclusion
+ * for a coding agent, which then rewrites a file that already exists.
+ *
+ * NO PATH ARGUMENT, ON PURPOSE. The caller spawns this with `cwd` set to the
+ * search root. ripgrep matches `--glob` against the path it PRINTS, so an
+ * absolute root makes every relative pattern (`src/**\/*.py`) unmatchable —
+ * only `**\/…` would work. With `cwd` at the root, ripgrep prints
+ * root-relative paths and both forms match. The caller resolves the printed
+ * paths back to absolute ones.
+ *
+ * `--hidden` is on because the interesting directories in a repo are hidden
+ * (`.github/`, `.agents/`); ripgrep still skips `.git` itself.
+ * `--no-require-git` makes `.gitignore` count even outside a git checkout, so
+ * the ignore rules do not silently change with the presence of `.git`.
+ * `--no-config` is prepended for the same reason the text search does it: a
+ * host `RIPGREP_CONFIG_PATH` can inject `--pre`, and a search backend has to be
+ * deterministic.
+ */
+export function buildFileSearchArgs(input: IFileSearchArgsInput): string[] {
+	const args = ['--no-config', '--files', '--hidden', '--no-require-git'];
+	if (input.explicitPath) args.push('--no-ignore');
+	args.push(`--glob=${input.pattern}`);
+	return args;
+}
+
+/** The parsed stdout of one file listing. */
+export interface IFileSearchParse {
+	/** Paths, in ripgrep's traversal order, capped at `maxResults`. */
+	paths: string[];
+	/** Number of paths kept (== `paths.length`). */
+	count: number;
+	/** True when the cap dropped paths that ripgrep did print. */
+	limitHit: boolean;
+}
+
+/**
+ * Parse `rg --files` stdout: one path per line, blank lines dropped.
+ *
+ * The cap is applied to the TOTAL, not per directory, and `limitHit` reports
+ * it so the tool can say the page is a page instead of the whole answer.
+ */
+export function parseFileSearchOutput(stdout: string, maxResults = 100): IFileSearchParse {
+	const all = stdout
+		.split('\n')
+		.map(line => line.replace(/\r$/, ''))
+		.filter(line => line.length > 0);
+	const paths = all.slice(0, Math.max(0, maxResults));
+	return { paths, count: paths.length, limitHit: all.length > paths.length };
 }
 
 /** One parsed `file:line:text` match. */

@@ -6,7 +6,9 @@
 > 移植了陈旚 todo 清单提醒、`INVALID_TOOL_ARGUMENTS`（含 codex 的流内限流分类）与
 > `process.exit()` 截断日志三项；`docs/upstream-sync-2026-12-11.md` 移植了
 > ripgrep 部分结果保留（dsh `5f3dc8397e`）与一次性命令的进程组终止
-> （codex `142cc38efc`）两项）。
+> （codex `142cc38efc`）两项；`docs/upstream-sync-2026-12-13.md` 移植了
+> `rg --files` 文件发现（dsh `e0f20088d8`）与管道 stdin 作为 prompt 上下文
+> （codex `48056df0e4`），并修掉上一轮遗留的四个文件工具契约缺陷）。
 
 dsh 是一个插件化（cordis 依赖注入）的大型 agent 平台，`packages/` 下有 54 个包。它的
 **架构**不适合搬进 code-agent（cordis 容器、session projection、S2 存储、WebUI 插件生态），

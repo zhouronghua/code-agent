@@ -36,6 +36,12 @@ export interface IFileQuery {
 	folderQueries: IFolderQuery[];
 	filePattern?: string;
 	maxResults?: number;
+	/**
+	 * True when the caller named the folder explicitly (the tool's `path`
+	 * argument) rather than defaulting to the workspace root. An explicit target
+	 * is searched even when it is gitignored — see `buildFileSearchArgs`.
+	 */
+	explicitPath?: boolean;
 }
 
 export interface IFileMatch {

@@ -9,6 +9,7 @@ import { IFileService } from 'vs/platform/files/common/files';
 import { IToolResult, IToolDiff } from 'vs/workbench/services/agent/common/agentModels';
 import { AgentTool } from '../agentTools';
 import { buildToolDiff } from '../agentDiff';
+import { validateEditArgs } from './fileToolContracts';
 
 export class EditFileTool extends AgentTool {
 	readonly name = 'edit_file';
@@ -42,14 +43,19 @@ export class EditFileTool extends AgentTool {
 
 	async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<IToolResult> {
 		const toolCallId = args._toolCallId as string || '';
-		const path = args.path as string;
-		const oldString = args.old_string as string;
-		const newString = args.new_string as string;
-		const replaceAll = args.replace_all as boolean || false;
 
 		if (signal?.aborted) {
 			return this.failure(toolCallId, 'Tool execution cancelled by user');
 		}
+
+		// Validate BEFORE touching the file: an empty `old_string` with
+		// `replace_all` used to insert new_string between every character, and a
+		// missing `new_string` used to write the literal text "undefined".
+		const validated = validateEditArgs(args);
+		if (validated.ok === false) {
+			return this.failure(toolCallId, validated.error);
+		}
+		const { path, oldString, newString, replaceAll } = validated;
 
 		try {
 			const uri = URI.file(path);

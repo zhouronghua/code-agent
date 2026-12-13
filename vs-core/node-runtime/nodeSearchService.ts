@@ -10,6 +10,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as nodePath from 'node:path';
 import { URI } from '../base/common/uri';
 import { ISearchService, ITextQuery, IFileQuery, ISearchComplete, IFileMatch } from '../workbench/services/search/common/search';
 import {
@@ -17,8 +19,10 @@ import {
 	RIPGREP_MAX_BUFFER_BYTES,
 	RIPGREP_TIMEOUT_MS,
 	SearchRunError,
+	buildFileSearchArgs,
 	buildTextSearchArgs,
 	classifyTextSearchRun,
+	parseFileSearchOutput,
 	parseTextSearchOutput,
 } from '../workbench/services/search/common/ripgrepRun';
 
@@ -70,35 +74,48 @@ export class NodeSearchService implements ISearchService {
 		const pattern = query.filePattern || '*';
 		const maxResults = query.maxResults || 100;
 
-		// `find` is spawned with an argv vector for the same reason ripgrep is:
-		// the glob comes from the model. Its exit status is ignored because
-		// `find` exits non-zero for a single unreadable directory while still
-		// printing every path it did reach — the partial-result rule of the text
-		// search applies here too.
-		const proc = spawnSync('find', [folder, '-name', pattern, '-type', 'f'], {
-			encoding: 'utf-8',
-			timeout: 10000,
-			maxBuffer: RIPGREP_MAX_BUFFER_BYTES,
-		});
-		const err = proc.error as NodeJS.ErrnoException | undefined;
-		if (err?.code === 'ENOENT') {
-			throw new SearchRunError('SEARCH_NO_RIPGREP', `find was not found: ${err.message}`);
+		// `rg --files --glob=<pattern>` instead of `find -name <pattern>`.
+		// `find -name` matches a BASENAME against a shell glob: it has no `**`
+		// and never matches a `/` inside the pattern, so the patterns this tool
+		// advertises (`**/*.ts`, `src/**/test_*.py`) returned NOTHING and the
+		// tool answered "No files found". The argv vector also removes the shell
+		// layer (the glob comes from the model) and gives the listing the same
+		// exit-code semantics as the text search: exit 2 with paths is a PARTIAL
+		// listing, not an empty one.
+		//
+		// ripgrep runs with `cwd` at the search root and no path argument, so it
+		// prints root-relative paths and a relative glob (`src/**/*.py`) matches.
+		// See `buildFileSearchArgs`.
+		if (!fs.existsSync(folder)) {
+			throw new SearchRunError('SEARCH_FAILED', `search root does not exist: ${folder}`);
 		}
 
-		const output = proc.stdout?.toString() || '';
-		const results = output.split('\n')
-			.filter(Boolean)
-			.slice(0, maxResults)
-			.map(p => ({ resource: URI.file(p) }));
-		return { results, limitHit: output.split('\n').filter(Boolean).length > results.length };
+		const args = buildFileSearchArgs({
+			pattern,
+			explicitPath: query.explicitPath === true,
+		});
+
+		const run = this._runRipgrep(args, folder);
+		const parsed = parseFileSearchOutput(run.stdout, maxResults);
+		const verdict = classifyTextSearchRun(run, parsed.count);
+		if (verdict.error) throw verdict.error;
+
+		return {
+			// ripgrep printed paths relative to `folder`; the tool reports absolute
+			// ones so a follow-up read_file can use them verbatim.
+			results: parsed.paths.map(p => ({ resource: URI.file(nodePath.resolve(folder, p)) })),
+			limitHit: parsed.limitHit,
+			incomplete: verdict.incomplete,
+		};
 	}
 
 	/** One ripgrep run, with stdout/stderr retained even on a non-zero exit. */
-	private _runRipgrep(args: string[]): IRipgrepRun {
+	private _runRipgrep(args: string[], cwd?: string): IRipgrepRun {
 		const proc = spawnSync(this._rgPath, args, {
 			encoding: 'utf-8',
 			timeout: RIPGREP_TIMEOUT_MS,
 			maxBuffer: RIPGREP_MAX_BUFFER_BYTES,
+			...(cwd ? { cwd } : {}),
 		});
 
 		const stdout = proc.stdout?.toString() || '';

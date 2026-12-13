@@ -9,6 +9,7 @@ import { IFileService } from 'vs/platform/files/common/files';
 import { IToolResult } from 'vs/workbench/services/agent/common/agentModels';
 import { AgentTool } from '../agentTools';
 import { buildToolDiff } from '../agentDiff';
+import { validateWriteArgs } from './fileToolContracts';
 
 export class WriteFileTool extends AgentTool {
 	readonly name = 'write_file';
@@ -34,12 +35,18 @@ export class WriteFileTool extends AgentTool {
 
 	async execute(args: Record<string, unknown>, signal?: AbortSignal): Promise<IToolResult> {
 		const toolCallId = args._toolCallId as string || '';
-		const path = args.path as string;
-		const content = args.content as string;
 
 		if (signal?.aborted) {
 			return this.failure(toolCallId, 'Tool execution cancelled by user');
 		}
+
+		// Validate before writing: a missing `content` used to surface as a raw
+		// Node type error ("The first argument must be of type string…").
+		const validated = validateWriteArgs(args);
+		if (validated.ok === false) {
+			return this.failure(toolCallId, validated.error);
+		}
+		const { path, content } = validated;
 
 		try {
 			const uri = URI.file(path);

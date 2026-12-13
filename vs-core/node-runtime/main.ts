@@ -26,6 +26,7 @@ import * as nodePath from 'node:path';
 import * as nodeOs from 'node:os';
 import * as fs from 'node:fs';
 import { URI } from '../base/common/uri';
+import { resolvePromptWithStdin } from './cliPrompt';
 import { AgentMode, MessageRole } from '../../src/vs/workbench/services/agent/common/agentModels';
 import { LLMProviderFactory } from '../../src/vs/workbench/services/agent/browser/llmProvider';
 import '../../src/vs/workbench/services/agent/browser/llmOpenai';
@@ -1434,6 +1435,22 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 	holdExit(success ? 0 : timedOut ? 124 : 1);
 }
 
+/**
+ * Read everything currently on stdin, or `undefined` when stdin is a TTY.
+ *
+ * Only called when this run consumes a prompt (see `main`). A pipe that never
+ * closes blocks here — the same caveat codex documents ("close stdin to start
+ * the turn"). A read error is not fatal: the run continues with the argv prompt.
+ */
+function readPipedStdin(): string | undefined {
+	if (process.stdin.isTTY) return undefined;
+	try {
+		return fs.readFileSync(0, 'utf-8');
+	} catch {
+		return undefined;
+	}
+}
+
 async function main() {
 	const opts = parseArgs();
 
@@ -1441,6 +1458,32 @@ async function main() {
 	if (opts.cwd) {
 		try { process.chdir(expandHomePath(opts.cwd)); }
 		catch (e) { console.error(`${C.red}[BATCH]${C.reset} cannot chdir to ${opts.cwd}: ${(e as Error).message}`); process.exit(2); }
+	}
+
+	// ---- Piped stdin as prompt context (codex `48056df0e4`) ----
+	// `git diff | code-agent "review this"` used to drop the diff, and
+	// `echo "task" | code-agent --batch` exited 2 with "no task provided" even
+	// though the prompt was on stdin. Read the pipe only when this run actually
+	// consumes a prompt: the interactive REPL reads stdin itself, so consuming
+	// it here would swallow the user's next lines.
+	//
+	// `--parallel "a" "b"` is left alone: appending the same payload to every
+	// task would duplicate it, and there is no single prompt to append to.
+	if (opts.tasks.length <= 1) {
+		const stdinText = (opts.tasks.length > 0 || opts.batch) ? readPipedStdin() : undefined;
+		const resolution = resolvePromptWithStdin({
+			prompt: opts.tasks.join(' '),
+			stdinText,
+			allowStdinAsPrompt: opts.batch,
+		});
+		if (resolution.error) {
+			console.error(`${C.red}[PROMPT]${C.reset} ${resolution.error}`);
+			process.exit(2);
+		}
+		if (resolution.usedStdin) {
+			console.log(`${C.dim}[PROMPT] read ${stdinText!.length} byte(s) from stdin${opts.tasks.length > 0 ? ' and appended them as a <stdin> block' : ''}${C.reset}`);
+		}
+		opts.tasks = resolution.prompt ? [resolution.prompt] : [];
 	}
 
 	// Resolve WHERE this run writes its state before anything touches a store.
@@ -2615,10 +2658,15 @@ async function main() {
 
 	displayPrompt();
 
-	// If a task was passed on CLI, inject it into the REPL so /btw works during execution
+	// If a task was passed on CLI, inject it into the REPL so /btw works during execution.
+	//
+	// Dispatched DIRECTLY instead of `rl.write(task + '\n')`: a prompt that
+	// carries a piped `<stdin>` block is multi-line, and readline emits one
+	// `line` event per newline — the block would run as N separate tasks. The
+	// collector's pipe rule ("one line is one input") is right for a human
+	// typing, but a resolved prompt is already one logical input.
 	if (opts.tasks.length > 0) {
-		const task = opts.tasks.join(' ');
-		rl.write(task + '\n');
+		void dispatchInput(opts.tasks.join(' '));
 	}
 }
 
