@@ -799,8 +799,28 @@ async function testPollBudget(): Promise<void> {
 	ok(!!tightExec, 'the over-budget poll really ran in the ReAct loop');
 	ok(!!tightExec && !/timed out/i.test(String(tightExec.error ?? '')),
 		`the over-budget poll stops itself instead of being killed by the harness (error=${tightExec?.error ?? 'none'})`);
-	ok(!!tightExec && /Attempt 1\//.test(String(tightExec.error ?? '')),
-		`the over-budget poll keeps the attempts it already made (${String(tightExec?.error ?? '').slice(0, 90)})`);
+	ok(!!tightExec && /Attempt 1\//.test(String(tightExec.result ?? tightExec.error ?? '')),
+		`the over-budget poll keeps the attempts it already made (${String(tightExec?.result ?? tightExec?.error ?? '').slice(0, 90)})`);
+	eq(tightExec?.success, true,
+		'a poll that ran out of wait budget is NOT recorded as a tool execution failure');
+
+	// The result flag has to match the tool's own words. The deadline branch says
+	// "Still running — NOT a failure, just the end of this call's wait budget" and
+	// "poll_budget_exhausted: call poll again to keep waiting", yet it used to
+	// return `failure()`. The 14-day task logs hold 132 of these recorded as
+	// failed tool executions (the largest poll failure group), which is what the
+	// task log's toolExecSuccessRate and the ERROR-level trace read.
+	{
+		const tool = new PollTool(new ScriptedTerminalService([1], 50), '/tmp');
+		const res = await tool.execute({
+			command: 'check', max_attempts: 30, initial_delay: 1, command_timeout: 200, _timeoutMs: 400,
+		});
+		eq(res.success, true, 'a poll whose wait budget ran out is a pending observation, not a failure');
+		ok(/poll_budget_exhausted/.test(res.output),
+			'the pending observation still tells the model to poll again');
+		ok(/NOT a failure/.test(res.output), 'the text still says it is not a failure');
+		eq(res.error, undefined, 'no error is reported for a pending observation');
+	}
 }
 
 // ---------------------------------------------------------------------------

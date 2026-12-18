@@ -252,6 +252,13 @@ export class PollTool extends AgentTool {
 			// followed by 最终交付总结). So it is reported as a pending observation
 			// with an explicit next step, and the marker lets the agent loop refuse a
 			// conclusion while the target has neither finished nor died.
+			//
+			// The result flag has to agree with that text: returning `failure()` here
+			// recorded 132 of these as failed tool executions in the 14-day task logs
+			// (the largest poll failure group) and painted them ERROR in the UI and in
+			// the trace, while the output itself said "NOT a failure". The DoD guard
+			// reads poll results through `isPoll`, not through `success`, so the
+			// pending-wait refusal is unaffected.
 			const remainingMs = deadline - Date.now();
 			if (remainingMs <= 0) {
 				const waited = Math.round((Date.now() - startedAt) / 1000);
@@ -265,7 +272,7 @@ export class PollTool extends AgentTool {
 					`(1/2/4/8/16/32 min). Raise \`max_attempts\` for more checks, or raise \`initial_delay\` ` +
 					`to shift the whole ladder later.`
 				);
-				return this.failure(toolCallId, allOutputs.join('\n\n'));
+				return this.success(toolCallId, allOutputs.join('\n\n'));
 			}
 
 			// Run the check command, never past the deadline
