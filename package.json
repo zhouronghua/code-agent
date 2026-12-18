@@ -1,6 +1,6 @@
 {
   "name": "@zhouronghua/code-agent",
-  "version": "0.3.85",
+  "version": "0.3.86",
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
   },
