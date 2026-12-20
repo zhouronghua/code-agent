@@ -27,6 +27,14 @@ import * as path from 'node:path';
 import { IToolResult } from 'vs/workbench/services/agent/common/agentModels';
 import { AgentTool, ToolRegistry } from './agentTools';
 import { agentHomeFileCandidates } from './agentHome';
+import {
+	IMcpBudgets,
+	McpStageKind,
+	McpTimeoutError,
+	budgetFor,
+	isMcpTimeoutError,
+	resolveMcpBudgets,
+} from './mcpRequestBudget';
 
 export interface McpServerSpec {
 	name: string;
@@ -49,8 +57,15 @@ export interface McpToolDef {
 export interface McpLoadOptions {
 	/** Global allowlist (intersected with each server's own allowlist). */
 	allowTools?: string[];
-	/** Per-request timeout in ms for HTTP transports (default 300000 = 5 min). */
+	/** Budget for one `tools/call` (default 300000 = 5 min). Does NOT apply to discovery. */
 	timeoutMs?: number;
+	/**
+	 * Deadline for one metadata lookup — `initialize` / `tools/list`, per stage
+	 * (default 10000 = 10 s). Kept separate from `timeoutMs` so startup can never
+	 * be held hostage for 10 minutes by a gateway that accepts the connection and
+	 * then stalls (codex `baea587286`).
+	 */
+	discoveryTimeoutMs?: number;
 	/** Server names to skip entirely (e.g. the memory server). */
 	skipServers?: string[];
 }
@@ -65,8 +80,6 @@ interface McpTransport {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
-
-const DEFAULT_MCP_TOOL_TIMEOUT_MS = 300000;
 
 function expandHome(p: string): string {
 	if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
@@ -117,10 +130,24 @@ class HttpMcpTransport implements McpTransport {
 	constructor(
 		private readonly _url: string,
 		private readonly _headers: Record<string, string>,
-		private readonly _timeoutMs: number,
+		private readonly _budgets: IMcpBudgets,
 	) {}
 
-	private async _send(payload: Record<string, unknown>, expectResponse: boolean): Promise<any> {
+	/**
+	 * Send one JSON-RPC request under the budget for its KIND.
+	 *
+	 * `kind` is 'discovery' for `initialize` / `tools/list` (10 s) and 'call' for
+	 * `tools/call` (the pre-existing 5 min). A budget overrun is converted into a
+	 * typed {@link McpTimeoutError} that names the stage — `fetch`'s own abort
+	 * message ("This operation was aborted") says nothing about which RPC hung.
+	 */
+	private async _send(
+		payload: Record<string, unknown>,
+		expectResponse: boolean,
+		kind: McpStageKind,
+	): Promise<any> {
+		const stage = String(payload.method ?? 'request');
+		const timeoutMs = budgetFor(this._budgets, kind);
 		const headers: Record<string, string> = {
 			'Content-Type': 'application/json',
 			'Accept': 'application/json, text/event-stream',
@@ -129,7 +156,11 @@ class HttpMcpTransport implements McpTransport {
 		if (this._sessionId) headers['mcp-session-id'] = this._sessionId;
 
 		const controller = new AbortController();
-		const timer = setTimeout(() => controller.abort(), this._timeoutMs);
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, timeoutMs);
 		try {
 			const res = await fetch(this._url, {
 				method: 'POST',
@@ -146,6 +177,9 @@ class HttpMcpTransport implements McpTransport {
 			if (!json) throw new Error(`empty/invalid MCP response: ${text.slice(0, 400)}`);
 			if (json.error) throw new Error(`MCP error ${json.error.code ?? ''}: ${json.error.message}`);
 			return json.result;
+		} catch (e) {
+			if (timedOut) throw new McpTimeoutError(stage, timeoutMs, kind);
+			throw e;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -163,20 +197,20 @@ class HttpMcpTransport implements McpTransport {
 				capabilities: {},
 				clientInfo: { name: 'code-agent', version: '1.0' },
 			},
-		}, true);
+		}, true, 'discovery');
 		try {
-			await this._send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }, false);
+			await this._send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }, false, 'discovery');
 		} catch { /* notification is best-effort */ }
 		this._initialized = true;
 	}
 
-	private async _call(method: string, params: Record<string, unknown>): Promise<any> {
+	private async _call(method: string, params: Record<string, unknown>, kind: McpStageKind): Promise<any> {
 		if (!this._initialized) await this.initialize();
-		return this._send({ jsonrpc: '2.0', id: ++this._rid, method, params }, true);
+		return this._send({ jsonrpc: '2.0', id: ++this._rid, method, params }, true, kind);
 	}
 
 	async listTools(): Promise<McpToolDef[]> {
-		const r = await this._call('tools/list', {});
+		const r = await this._call('tools/list', {}, 'discovery');
 		return (r && r.tools) || [];
 	}
 
@@ -194,7 +228,7 @@ class HttpMcpTransport implements McpTransport {
 	}
 
 	private async _callToolOnce(name: string, args: Record<string, unknown>): Promise<string> {
-		const r = await this._call('tools/call', { name, arguments: args });
+		const r = await this._call('tools/call', { name, arguments: args }, 'call');
 		const content = (r && r.content) || [];
 		const text = content
 			.map((c: any) => (c && c.type === 'text' ? c.text : JSON.stringify(c)))
@@ -214,13 +248,14 @@ class StdioMcpTransport implements McpTransport {
 	private _proc?: ChildProcessWithoutNullStreams;
 	private _rid = 0;
 	private _buf = '';
-	private _pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+	private _pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 	private _initialized = false;
 
 	constructor(
 		private readonly _command: string,
 		private readonly _args: string[],
 		private readonly _env: Record<string, string>,
+		private readonly _budgets: IMcpBudgets,
 	) {}
 
 	async initialize(): Promise<void> {
@@ -234,16 +269,25 @@ class StdioMcpTransport implements McpTransport {
 		proc.stdout.on('data', (d: string) => this._onData(d));
 		proc.stderr.on('data', () => { /* surfaced only on failure */ });
 		proc.on('exit', () => {
-			for (const [, p] of this._pending) p.reject(new Error('MCP stdio process exited'));
-			this._pending.clear();
+			this._rejectPending(new Error('MCP stdio process exited'));
 		});
 		await this._request('initialize', {
 			protocolVersion: '2024-11-05',
 			capabilities: {},
 			clientInfo: { name: 'code-agent', version: '1.0' },
-		});
+		}, 'discovery');
 		this._notify('notifications/initialized', {});
 		this._initialized = true;
+	}
+
+	/** Fail every in-flight request and stop its deadline timer. */
+	private _rejectPending(error: Error): void {
+		const pending = [...this._pending.values()];
+		this._pending.clear();
+		for (const p of pending) {
+			clearTimeout(p.timer);
+			p.reject(error);
+		}
 	}
 
 	private _onData(chunk: string): void {
@@ -258,6 +302,7 @@ class StdioMcpTransport implements McpTransport {
 			if (msg && msg.id !== undefined && this._pending.has(msg.id)) {
 				const p = this._pending.get(msg.id)!;
 				this._pending.delete(msg.id);
+				clearTimeout(p.timer);
 				if (msg.error) p.reject(new Error(`MCP error ${msg.error.code ?? ''}: ${msg.error.message}`));
 				else p.resolve(msg.result);
 			}
@@ -268,15 +313,28 @@ class StdioMcpTransport implements McpTransport {
 		try { this._proc?.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n'); } catch { /* ignore */ }
 	}
 
-	private _request(method: string, params: Record<string, unknown>): Promise<any> {
+	/**
+	 * Send one JSON-RPC request and bound it by the budget for its kind.
+	 *
+	 * Before this bound existed the promise simply never settled if the child
+	 * stopped answering, which hung startup (`initialize`) and every later
+	 * `tools/call` forever with no diagnostic at all.
+	 */
+	private _request(method: string, params: Record<string, unknown>, kind: McpStageKind): Promise<any> {
+		const timeoutMs = budgetFor(this._budgets, kind);
 		return new Promise((resolve, reject) => {
 			if (!this._proc) return reject(new Error('MCP stdio process not started'));
 			const id = ++this._rid;
-			this._pending.set(id, { resolve, reject });
+			const timer = setTimeout(() => {
+				this._pending.delete(id);
+				reject(new McpTimeoutError(method, timeoutMs, kind));
+			}, timeoutMs);
+			this._pending.set(id, { resolve, reject, timer });
 			try {
 				this._proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
 			} catch (e) {
 				this._pending.delete(id);
+				clearTimeout(timer);
 				reject(e as Error);
 			}
 		});
@@ -284,13 +342,13 @@ class StdioMcpTransport implements McpTransport {
 
 	async listTools(): Promise<McpToolDef[]> {
 		if (!this._initialized) await this.initialize();
-		const r = await this._request('tools/list', {});
+		const r = await this._request('tools/list', {}, 'discovery');
 		return (r && r.tools) || [];
 	}
 
 	async callTool(name: string, args: Record<string, unknown>): Promise<string> {
 		if (!this._initialized) await this.initialize();
-		const r = await this._request('tools/call', { name, arguments: args });
+		const r = await this._request('tools/call', { name, arguments: args }, 'call');
 		const content = (r && r.content) || [];
 		const text = content
 			.map((c: any) => (c && c.type === 'text' ? c.text : JSON.stringify(c)))
@@ -302,7 +360,10 @@ class StdioMcpTransport implements McpTransport {
 	dispose(): void {
 		try { this._proc?.kill(); } catch { /* ignore */ }
 		this._proc = undefined;
-		this._pending.clear();
+		this._initialized = false;
+		// Clearing the map without settling left any in-flight request pending
+		// forever; reject them so the caller gets an answer.
+		this._rejectPending(new Error('MCP stdio transport disposed'));
 	}
 }
 
@@ -401,7 +462,7 @@ export async function createMcpTools(
 	const transports: McpTransport[] = [];
 	const seen = new Set<string>();
 	const skip = new Set(opts.skipServers || []);
-	const timeoutMs = opts.timeoutMs || DEFAULT_MCP_TOOL_TIMEOUT_MS;
+	const budgets = resolveMcpBudgets({ timeoutMs: opts.timeoutMs, discoveryTimeoutMs: opts.discoveryTimeoutMs });
 
 	for (const spec of specs) {
 		if (skip.has(spec.name)) continue;
@@ -413,8 +474,8 @@ export async function createMcpTools(
 		let transport: McpTransport | undefined;
 		try {
 			transport = spec.url
-				? new HttpMcpTransport(spec.url, spec.headers || {}, timeoutMs)
-				: new StdioMcpTransport(spec.command!, spec.args || [], spec.env || {});
+				? new HttpMcpTransport(spec.url, spec.headers || {}, budgets)
+				: new StdioMcpTransport(spec.command!, spec.args || [], spec.env || {}, budgets);
 			await transport.initialize();
 			const defs = await transport.listTools();
 			const allow = intersectAllow(spec.tools, opts.allowTools);
@@ -434,7 +495,12 @@ export async function createMcpTools(
 			const suffix = allow ? ` (allowlist of ${allow.size})` : '';
 			logger(`[MCP] ${spec.name}: ${loaded}/${defs.length} tools loaded${suffix}`);
 		} catch (e) {
-			logger(`[MCP] ${spec.name} failed: ${(e as Error).message || String(e)}`);
+			// A discovery timeout is reported as such (which stage, which budget)
+			// so "the gateway never answered" is distinguishable from a crash.
+			const detail = isMcpTimeoutError(e)
+				? `${e.message} — tools from this server are skipped for this run`
+				: ((e as Error).message || String(e));
+			logger(`[MCP] ${spec.name} failed: ${detail}`);
 			try { transport?.dispose(); } catch { /* ignore */ }
 		}
 	}
