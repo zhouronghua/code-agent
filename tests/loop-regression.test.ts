@@ -27,7 +27,7 @@ import { AgentLoop } from 'vs/workbench/contrib/agent/common/agent';
 import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
 import { AgentTool, ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
-import { MAX_TOTAL_VERIFICATION_ROUNDS, STAGNATION_MIN_REPEATS } from 'vs/workbench/contrib/agent/common/agentProgressGuard';
+import { MAX_STAGNATION_NUDGES, MAX_TOTAL_VERIFICATION_ROUNDS, STAGNATION_MIN_REPEATS } from 'vs/workbench/contrib/agent/common/agentProgressGuard';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -182,22 +182,105 @@ async function testPingPong(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// B. identical repeated action must terminate
+// B. identical repeated action must be nudged, then bounded
 // ---------------------------------------------------------------------------
 async function testSameCallLoop(): Promise<void> {
-	console.log('\n[loop-regression] B. identical repeated action terminates');
+	console.log('\n[loop-regression] B. identical repeated action is nudged, then bounded');
 
 	const cmd = 'cd /work/ronghua.zhou/code/agent_bm && printf "tree_dirty=%s HEAD=%s"';
 	const provider = new SameCallProvider(cmd);
 	const tool = new FixedOutputTool('tree_dirty=0 HEAD=abc123');
 	const agent = makeAgent(provider, tool, 400);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
 
 	await agent.run('check the tree state');
 	console.log(`    provider calls: ${provider.calls}, tool executions: ${tool.executions}`);
 
-	ok(tool.executions <= STAGNATION_MIN_REPEATS + 1,
-		`the identical command stopped at the stagnation threshold (got ${tool.executions})`);
-	ok(provider.calls < 20, `the run did not burn 400 steps (calls=${provider.calls})`);
+	// A repeat is a MODEL failure, not a reason to abandon the task: the run is
+	// nudged to change approach (session_1797813385597_ds3x31 stopped on the very
+	// first verdict and delivered nothing).
+	const nudges = seen.filter(m => m.includes('repeated the same action') && m.includes('Do something DIFFERENT'));
+	eq(nudges.length, MAX_STAGNATION_NUDGES,
+		`the model was nudged ${MAX_STAGNATION_NUDGES} times before the run gave up`);
+	ok(seen.some(m => m.includes('which path should I take next')),
+		'the final stop asks the user for a decision instead of silently walking away');
+	ok(tool.executions <= STAGNATION_MIN_REPEATS * (MAX_STAGNATION_NUDGES + 1),
+		`the identical command is bounded by the nudge budget (got ${tool.executions})`);
+	ok(provider.calls < 40, `the run did not burn 400 steps (calls=${provider.calls})`);
+
+	agent.dispose();
+}
+
+/**
+ * The regression for session_1797813385597_ds3x31.
+ *
+ * The model re-ran `git diff --stat && git diff | head -200` six times in a row
+ * (it had already made the edits and never pushed them to Gerrit / triggered
+ * CI). The stagnation guard printed "Stopping here…" and the run ended with the
+ * requested work undone.
+ *
+ * Contract: a repeated call must NUDGE the model and keep the run alive. The
+ * task may only stop when the work is done, or when the model is genuinely
+ * blocked on a decision.
+ */
+class StuckThenWorksProvider implements ILLMProvider {
+	readonly name = 'stuck-then-works';
+	calls = 0;
+
+	async complete(messages: IAgentMessage[]): Promise<IAgentMessage> {
+		this.calls++;
+		const nudged = messages.some(m => m.role === MessageRole.User && m.content.includes('Do something DIFFERENT'));
+		if (!nudged) {
+			// the degenerate loop: the same call, over and over
+			return createMessage(MessageRole.Assistant, 'let me look at the diff again', {
+				toolCalls: [{ id: `c${this.calls}`, name: 'run_terminal', arguments: { command: 'git diff --stat' } }],
+			});
+		}
+		// after the nudge: do the actual work, then finish
+		if (this.calls < 12) {
+			return createMessage(MessageRole.Assistant, 'pushing the patch', {
+				toolCalls: [{ id: `c${this.calls}`, name: 'run_terminal', arguments: { command: `git push origin HEAD~${this.calls}` } }],
+			});
+		}
+		return createMessage(MessageRole.Assistant, 'patch pushed to gerrit and CI triggered');
+	}
+
+	async *stream(): AsyncIterableIterator<string> { yield ''; }
+	countTokens(t: string): number { return Math.ceil((t || '').length / 4); }
+	supportsStreaming(): boolean { return false; }
+}
+
+/** Echoes the command, so different commands produce different results. */
+class EchoTool extends AgentTool {
+	readonly name = 'run_terminal';
+	readonly description = 'runs a command';
+	readonly parameters = { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] };
+	executions = 0;
+	async execute(args: Record<string, unknown>): Promise<IToolResult> {
+		this.executions++;
+		return { toolCallId: '', success: true, output: `ran: ${String(args.command)}` };
+	}
+}
+
+async function testStagnationNudgeKeepsWorking(): Promise<void> {
+	console.log('\n[loop-regression] B2. a stuck model is nudged, not abandoned');
+
+	const provider = new StuckThenWorksProvider();
+	const tool = new EchoTool();
+	const agent = makeAgent(provider, tool, 400);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('整理 patch 推到 gerrit 并触发 ci');
+
+	console.log(`    provider calls: ${provider.calls}, tool executions: ${tool.executions}`);
+	ok(seen.some(m => m.includes('Do something DIFFERENT')), 'the stuck model was nudged to change approach');
+	ok(seen.some(m => m.includes('patch pushed to gerrit and CI triggered')),
+		'the run went on to finish the requested work instead of stopping');
+	ok(tool.executions > STAGNATION_MIN_REPEATS,
+		`work continued after the repeat threshold (executions=${tool.executions})`);
+	ok(!seen.some(m => m.includes('Stopping here')), 'the run never printed the give-up message');
 
 	agent.dispose();
 }
@@ -628,6 +711,7 @@ async function testGuardGivesUpWithHandoff(): Promise<void> {
 (async () => {
 	await testPingPong();
 	await testSameCallLoop();
+	await testStagnationNudgeKeepsWorking();
 	await testRealWorkNotStopped();
 	await testWalkAwayIsRefused();
 	await testWalkAwayAcceptedWhenNotConditional();

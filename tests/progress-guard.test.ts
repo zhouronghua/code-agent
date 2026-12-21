@@ -23,11 +23,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import {
+	MAX_STAGNATION_NUDGES,
 	MAX_TOTAL_VERIFICATION_ROUNDS,
 	ProgressTracker,
 	STAGNATION_MIN_REPEATS,
 	resultDigest,
 	stagnationMessage,
+	stagnationNudgeMessage,
 	toolCallSignature,
 } from 'vs/workbench/contrib/agent/common/agentProgressGuard';
 
@@ -238,6 +240,20 @@ const msg = stagnationMessage(6, 'run_terminal');
 ok(msg.includes('run_terminal'), 'the message names the repeated tool');
 ok(msg.includes('6'), 'the message reports the repeat count');
 ok(msg.includes('Stopping'), 'the message says the run is stopping');
+ok(msg.includes('decision'), 'the final stop asks the user for a decision instead of walking away');
+
+// The nudge is what keeps the run alive: a repeat is a MODEL failure, and the
+// agent must tell the model to change approach rather than abandon the task
+// (session_1797813385597_ds3x31 stopped on the first verdict with nothing done).
+ok(MAX_STAGNATION_NUDGES >= 1 && MAX_STAGNATION_NUDGES <= 10,
+	`the nudge budget (${MAX_STAGNATION_NUDGES}) is sane`);
+const nudge = stagnationNudgeMessage(6, 'run_terminal', 1, MAX_STAGNATION_NUDGES);
+ok(nudge.includes('run_terminal'), 'the nudge names the repeated tool');
+ok(nudge.includes('6'), 'the nudge reports the repeat count');
+ok(nudge.includes('DIFFERENT'), 'the nudge tells the model to change approach');
+ok(nudge.includes('NOT finished'), 'the nudge says the task is not finished yet');
+ok(nudge.includes('blocked'), 'the nudge allows stopping only when genuinely blocked on a decision');
+ok(!nudge.includes('Stopping here'), 'the nudge does not tell the run to stop');
 
 // ---------------------------------------------------------------------------
 console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);

@@ -195,9 +195,12 @@ for line in clean_b.split('\n'):
         print('   ', s[:190])
 check(total_b > 0, 'the run started')
 check(total_b < MAX_STEPS, f'stopped before max_steps ({total_b} < {MAX_STEPS})')
-check(total_b <= 12, f'bounded by the stagnation guard ({total_b} <= 12)')
+# 6 identical calls per nudge window x (3 nudges + the final give-up) = 24.
+check(total_b <= 30, f'bounded by the stagnation guard + nudge budget ({total_b} <= 30)')
 check('repeated the same action' in clean_b or 'Stopping here' in clean_b,
       'the agent said it was repeating itself instead of silently spinning')
+check('Do something DIFFERENT' in clean_b,
+      'the agent nudged the model to change approach before giving up')
 
 print()
 print('=' * 78)

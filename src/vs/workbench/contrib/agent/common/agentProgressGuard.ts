@@ -42,6 +42,22 @@
 export const STAGNATION_MIN_REPEATS = 6;
 
 /**
+ * How many corrective nudges a stuck run gets before it may stop.
+ *
+ * The guard used to STOP the run on the first stagnation verdict. That is how
+ * session_1797813385597_ds3x31 ended with nothing delivered: the model re-ran
+ * `git diff --stat && git diff | head -200` six times, the guard printed
+ * "Stopping here…", and the requested work (push the patch to Gerrit, trigger
+ * CI) was never done.
+ *
+ * A repeated call is a MODEL failure. The agent's job is to tell the model to
+ * change approach and keep going — not to abandon the task. Only when the
+ * nudges are spent (the run genuinely cannot make progress) may it stop, and
+ * then it must ask the user to choose a path instead of silently walking away.
+ */
+export const MAX_STAGNATION_NUDGES = 3;
+
+/**
  * Hard ceiling on verification rounds per run, independent of the consecutive
  * counter. A run that keeps "finishing" and being re-verified cannot exceed it,
  * which is the safety net that would have stopped the 2109-round task.
@@ -166,9 +182,28 @@ export class ProgressTracker {
 	}
 }
 
-/** The message shown when the guard stops a stuck run. */
+/**
+ * The corrective nudge injected when a run repeats itself.
+ *
+ * It is a User-role message (like every other guard nudge) so the model treats
+ * it as an instruction, and it names the concrete alternatives instead of just
+ * complaining: the model that looped on `git diff` had already made the edits
+ * and only needed to be pushed to the next unfinished step.
+ */
+export function stagnationNudgeMessage(streak: number, toolName: string, round: number, maxRounds: number): string {
+	return `[System note ${round}/${maxRounds}] You have repeated the same action (${toolName}) ${streak} times and it returned an identical result each time, ` +
+		`so nothing new is being learned. Repeating it again cannot change the outcome. ` +
+		`Do something DIFFERENT now: change the command or its arguments, read the file you are guessing about, ` +
+		`run a different check, or move on to the next unfinished part of the task. ` +
+		`The task is NOT finished until the work the user asked for is actually done — do not stop here. ` +
+		`Only if you are genuinely blocked (two or more viable paths and you cannot tell which one the user wants), ` +
+		`stop and state the blocker plus the options you need decided.`;
+}
+
+/** The message shown when the guard stops a stuck run (nudge budget spent). */
 export function stagnationMessage(streak: number, toolName: string): string {
 	return `I have repeated the same action (${toolName}) ${streak} times and it returned an identical result each time, ` +
 		`so nothing new is being learned. Stopping here instead of burning more steps. ` +
-		`The work already done is in the conversation above; tell me what to change and I will continue from there.`;
+		`The work already done is in the conversation above. ` +
+		`I need a decision from you to continue: which path should I take next?`;
 }

@@ -67,9 +67,11 @@ import {
 	toPendingHint,
 } from './agentBtwUndo';
 import {
+	MAX_STAGNATION_NUDGES,
 	MAX_TOTAL_VERIFICATION_ROUNDS,
 	ProgressTracker,
 	stagnationMessage,
+	stagnationNudgeMessage,
 } from './agentProgressGuard';
 import { join } from 'path';
 import { agentHomeDir } from './agentHome';
@@ -1640,6 +1642,12 @@ export class AgentLoop {
 		 * verification budget either.
 		 */
 		const progress = new ProgressTracker();
+		/**
+		 * Corrective nudges spent on a run that keeps repeating one identical call.
+		 * Bounded: a model that ignores every nudge must not spin to maxSteps, but
+		 * the run is NOT abandoned on the first verdict — see MAX_STAGNATION_NUDGES.
+		 */
+		let stagnationNudges = 0;
 		// Corrective rounds used after a degenerate reasoning loop produced no answer.
 		let reasoningCorrectionRounds = 0;
 		// Whether any tool has actually been executed this run. Used to keep the
@@ -1676,11 +1684,12 @@ export class AgentLoop {
 		 */
 		let asyncWaitRounds = 0;
 
-		while (stepCount < this._config.maxSteps) {
+		// Labelled so the stagnation guard can abandon the REST of this step's tool
+		// calls and start a fresh iteration (see the stagnation branch below).
+		agentLoop: while (stepCount < this._config.maxSteps) {
 			if (token.isCancellationRequested) {
 				throw new Error('Cancelled');
 			}
-
 			// ---- Langfuse: one step observation per ReAct iteration ----
 			// Created manually (not via a callback) so the loop's continue/break
 			// control flow is untouched, and closed in the `finally` below. The
@@ -2249,9 +2258,42 @@ export class AgentLoop {
 				// is pure waste: the logs show one command re-run 451x, 308x and 98x
 				// in single tasks. `consecutiveToolOnlySteps` never caught these
 				// because the model DID emit text between the repeats.
+				//
+				// A repeat is a MODEL failure, not a reason to abandon the task. This
+				// branch used to `return` on the first verdict, which is how
+				// session_1797813385597_ds3x31 ended with nothing delivered: the model
+				// re-ran `git diff --stat && git diff | head -200` six times and the run
+				// stopped before the patch was pushed to Gerrit / CI triggered. Now the
+				// model is NUDGED to change approach and the run keeps going; it may
+				// only stop once the nudge budget is spent, and then it asks the user
+				// to pick a path instead of silently walking away.
 				const verdict = progress.record(toolCall.name, toolCall.arguments, execRecord.result);
 				if (verdict.stagnant) {
 					this._noteSignal('stagnation', `${toolCall.name} x${verdict.streak} with identical result`, stepCount);
+					// Every tool_call_id in this response must still be answered, or the
+					// API rejects the next request (same reason as the /btw skip above).
+					const rest = response.toolCalls.slice(response.toolCalls.indexOf(toolCall) + 1);
+					for (const skipped of rest) {
+						const skippedMsg = createMessage(MessageRole.Tool,
+							'[skipped] the previous call repeated an identical action; change approach before retrying',
+							{ toolCallId: skipped.id });
+						this._context.addMessage(skippedMsg);
+						this._onDidReceiveMessage.fire(skippedMsg);
+					}
+					if (stagnationNudges < MAX_STAGNATION_NUDGES) {
+						stagnationNudges++;
+						const nudgeMsg = createMessage(MessageRole.User,
+							stagnationNudgeMessage(verdict.streak, toolCall.name, stagnationNudges, MAX_STAGNATION_NUDGES));
+						this._context.addMessage(nudgeMsg);
+						this._onDidReceiveMessage.fire(nudgeMsg);
+						// Fresh window: the model gets STAGNATION_MIN_REPEATS new calls
+						// before the guard fires again, so one nudge is not consumed by
+						// the very next repeat.
+						progress.reset();
+						this._stepRecords.push(stepRecord);
+						stepCount++;
+						continue agentLoop;
+					}
 					const stuckMsg = createMessage(MessageRole.Assistant, stagnationMessage(verdict.streak, toolCall.name));
 					this._context.addMessage(stuckMsg);
 					this._onDidReceiveMessage.fire(stuckMsg);
