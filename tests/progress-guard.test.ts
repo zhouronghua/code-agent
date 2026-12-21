@@ -23,10 +23,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import {
+	MAX_REASONING_LOOP_ROUNDS,
 	MAX_STAGNATION_NUDGES,
 	MAX_TOTAL_VERIFICATION_ROUNDS,
 	ProgressTracker,
 	STAGNATION_MIN_REPEATS,
+	isRepeatedReasoning,
+	renderReasoningLoopNudge,
 	resultDigest,
 	stagnationMessage,
 	stagnationNudgeMessage,
@@ -254,6 +257,38 @@ ok(nudge.includes('DIFFERENT'), 'the nudge tells the model to change approach');
 ok(nudge.includes('NOT finished'), 'the nudge says the task is not finished yet');
 ok(nudge.includes('blocked'), 'the nudge allows stopping only when genuinely blocked on a decision');
 ok(!nudge.includes('Stopping here'), 'the nudge does not tell the run to stop');
+
+// ---------------------------------------------------------------------------
+// 9. Cross-step reasoning loop (the retry of session_1797813385597_ds3x31)
+// ---------------------------------------------------------------------------
+console.log('\n[progress-guard] cross-step reasoning loop');
+
+const STUCK = [
+	'The build dir `cmake_build_gcu500_37` is stale — it was configured against an older source tree.',
+	'Wait — actually the errors are in ConvertLayoutOpToLLVM.cpp which is a source file in the current tree.',
+	'Let me check whether the build dir is actually usable.',
+	'Let me check the git log for the triton submodule pointer.',
+].join('\n');
+
+ok(isRepeatedReasoning(STUCK, STUCK), 'a byte-identical reasoning block is a repeat');
+ok(isRepeatedReasoning(STUCK, `I keep repeating the same command.\n${STUCK}`),
+	'a repeat with a new opening line is still a repeat (the session shape)');
+ok(!isRepeatedReasoning(STUCK, 'A completely different plan:\n- read the file\n- run the build\n- push the patch'),
+	'different reasoning is not a repeat');
+ok(!isRepeatedReasoning(undefined, STUCK), 'the first step has nothing to repeat');
+ok(!isRepeatedReasoning(STUCK, undefined), 'a step without reasoning is not a repeat');
+ok(!isRepeatedReasoning('Let me check.', 'Let me check.'),
+	'a one-line reasoning block is normal planning, not a loop');
+ok(!isRepeatedReasoning(STUCK, STUCK.split('\n').slice(0, 2).join('\n')),
+	'a short block is not a loop even when it matches');
+
+const loopNudge = renderReasoningLoopNudge(1, MAX_REASONING_LOOP_ROUNDS, 'run_terminal({"command":"git log"})');
+ok(loopNudge.includes('VERBATIM'), 'the nudge says the reasoning repeated verbatim');
+ok(loopNudge.includes('git log'), 'the nudge names the call that must not be re-issued');
+ok(loopNudge.includes('NOT finished'), 'the nudge says the task is not finished yet');
+ok(!loopNudge.includes('Stopping here'), 'the nudge does not tell the run to stop');
+ok(MAX_REASONING_LOOP_ROUNDS >= 1 && MAX_REASONING_LOOP_ROUNDS <= 10,
+	`the reasoning-loop budget (${MAX_REASONING_LOOP_ROUNDS}) is sane`);
 
 // ---------------------------------------------------------------------------
 console.log(`\n${failed === 0 ? 'ALL TESTS PASSED' : 'TESTS FAILED'}: ${passed} passed, ${failed} failed`);

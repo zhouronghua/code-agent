@@ -67,6 +67,82 @@ export const MAX_TOTAL_VERIFICATION_ROUNDS = 40;
 /** Tools whose repetition is the tool's own design, not a stuck agent. */
 const REPETITION_EXEMPT_TOOLS = new Set(['poll']);
 
+// ---------------------------------------------------------------------------
+// Cross-step reasoning loop
+// ---------------------------------------------------------------------------
+
+/**
+ * How many corrective rounds a model that re-emits its own thinking gets.
+ *
+ * Separate from MAX_STAGNATION_NUDGES: this fires on the SECOND identical
+ * reasoning block (long before the 6-repeat stagnation threshold), so it is the
+ * early, root-cause signal rather than the symptom.
+ */
+export const MAX_REASONING_LOOP_ROUNDS = 3;
+
+/** Below this size a repeated reasoning block is normal planning, not a loop. */
+const REASONING_REPEAT_MIN_CHARS = 200;
+/** A loop has to be a real paragraph, not a one-liner. */
+const REASONING_REPEAT_MIN_LINES = 3;
+/** Share of the current block's lines that must already be in the previous one. */
+const REASONING_REPEAT_MIN_SHARE = 0.8;
+
+/** Non-empty, trimmed lines of a reasoning block. */
+function reasoningLines(text: string): Set<string> {
+	const out = new Set<string>();
+	for (const line of text.split('\n')) {
+		const trimmed = line.trim();
+		if (trimmed) out.add(trimmed);
+	}
+	return out;
+}
+
+/**
+ * Cross-step reasoning loop: the model re-emits the SAME thinking it produced
+ * on the previous step.
+ *
+ * Observed in session_1797813385597_ds3x31 (deepseek, thinking mode): from
+ * step 322 on, every step's reasoning_content was byte-identical (1262 chars,
+ * 6 lines) and every step re-issued the same `git log` command — 24 times in
+ * total. The stagnation nudge was read ("I need to stop repeating") and then
+ * ignored, because the anchor was the model's OWN reasoning: the thinking-mode
+ * API requires reasoning_content to be echoed back on every assistant message,
+ * so each step continued the stuck paragraph instead of reading the tool
+ * result.
+ *
+ * `isDegenerateReasoning` cannot see this: it looks for one line repeated 20+
+ * times INSIDE a block, and only runs when the model produced no tool call.
+ */
+export function isRepeatedReasoning(prev: string | undefined, current: string | undefined): boolean {
+	if (!prev || !current) return false;
+	if (current.length < REASONING_REPEAT_MIN_CHARS) return false;
+	const cur = reasoningLines(current);
+	if (cur.size < REASONING_REPEAT_MIN_LINES) return false;
+	const before = reasoningLines(prev);
+	if (before.size === 0) return false;
+	let shared = 0;
+	for (const line of cur) if (before.has(line)) shared++;
+	return shared / cur.size >= REASONING_REPEAT_MIN_SHARE;
+}
+
+/**
+ * The nudge injected when the model's reasoning repeats across steps.
+ *
+ * It names the command that must not be re-issued: the generic "do something
+ * different" of the stagnation nudge was read and ignored 3 times in a row.
+ */
+export function renderReasoningLoopNudge(round: number, maxRounds: number, repeatedCommand?: string): string {
+	const cmd = repeatedCommand
+		? ` The call you keep re-issuing is:\n  ${repeatedCommand}\n`
+		: '';
+	return `[System note ${round}/${maxRounds}] Your reasoning repeated the previous step VERBATIM — you are continuing your own ` +
+		`earlier thinking instead of reading the tool results. That thinking has been removed from the conversation.${cmd}` +
+		`Its output is already above; running it again cannot change it. ` +
+		`Re-derive the state from the tool results you already have and take a DIFFERENT action now ` +
+		`(a different command, read the file, or move on to the next unfinished part of the task). ` +
+		`The task is NOT finished until the work the user asked for is actually done.`;
+}
+
 /**
  * Stable signature of one tool call: name + canonicalised arguments.
  *

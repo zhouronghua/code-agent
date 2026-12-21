@@ -257,10 +257,97 @@ class EchoTool extends AgentTool {
 	readonly description = 'runs a command';
 	readonly parameters = { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] };
 	executions = 0;
+	readonly commands: string[] = [];
 	async execute(args: Record<string, unknown>): Promise<IToolResult> {
 		this.executions++;
+		this.commands.push(String(args.command));
 		return { toolCallId: '', success: true, output: `ran: ${String(args.command)}` };
 	}
+}
+
+/**
+ * The regression for the RETRY of session_1797813385597_ds3x31.
+ *
+ * The model (deepseek, thinking mode) re-emitted the SAME reasoning paragraph
+ * on every step and re-issued the same `git log` command 24 times. The
+ * stagnation nudge was read ("I need to stop repeating") and then ignored,
+ * because the anchor was the model's OWN reasoning — the thinking-mode API
+ * requires reasoning_content to be echoed back on every assistant message, so
+ * each step continued the stuck paragraph instead of reading the tool result.
+ * The run stopped after 3 nudges with the requested work undone.
+ *
+ * Contract: a cross-step reasoning repeat is detected on the SECOND identical
+ * block (long before the 6-repeat stagnation threshold), the repeated reasoning
+ * is dropped from the context, the repeated call is not executed again, and the
+ * run keeps going until the work is done.
+ */
+const STUCK_REASONING = [
+	'The build dir `cmake_build_gcu500_37` is stale — it was configured against an older source tree.',
+	'Wait — actually the errors are in ConvertLayoutOpToLLVM.cpp which is a source file in the current tree.',
+	'Let me check whether the build dir is actually usable.',
+	'Let me check the git log for the triton submodule pointer.',
+].join('\n');
+
+class ReasoningLoopProvider implements ILLMProvider {
+	readonly name = 'reasoning-loop';
+	calls = 0;
+
+	async complete(messages: IAgentMessage[]): Promise<IAgentMessage> {
+		this.calls++;
+		// The anchor is the model's own echoed reasoning: while it is still in the
+		// history the model keeps continuing it, whatever the tool result said.
+		const anchored = this.calls === 1 || messages.some(m =>
+			m.role === MessageRole.Assistant && (m.reasoningContent || '').includes('cmake_build_gcu500_37'));
+		if (anchored) {
+			return createMessage(MessageRole.Assistant, '', {
+				reasoningContent: STUCK_REASONING,
+				toolCalls: [{
+					id: `c${this.calls}`, name: 'run_terminal',
+					arguments: { command: 'git log --oneline -3 -- ConvertLayoutOpToLLVM.cpp' },
+				}],
+			});
+		}
+		// anchor dropped -> the model re-derives from the tool results and works
+		if (this.calls < 8) {
+			return createMessage(MessageRole.Assistant, 'reconfiguring the build dir', {
+				reasoningContent: `step ${this.calls}: the build dir is stale, so configure a fresh one.`,
+				toolCalls: [{
+					id: `c${this.calls}`, name: 'run_terminal',
+					arguments: { command: `cmake -B build-${this.calls}` },
+				}],
+			});
+		}
+		return createMessage(MessageRole.Assistant, 'patch pushed to gerrit and CI triggered');
+	}
+
+	async *stream(): AsyncIterableIterator<string> { yield ''; }
+	countTokens(t: string): number { return Math.ceil((t || '').length / 4); }
+	supportsStreaming(): boolean { return false; }
+}
+
+async function testReasoningLoopIsBroken(): Promise<void> {
+	console.log('\n[loop-regression] B3. a cross-step reasoning loop is broken, not stopped');
+
+	const provider = new ReasoningLoopProvider();
+	const tool = new EchoTool();
+	const agent = makeAgent(provider, tool, 400);
+	const seen: string[] = [];
+	agent.onDidReceiveMessage(m => { if (m.content) seen.push(m.content); });
+
+	await agent.run('整理 patch 推到 gerrit 并触发 ci');
+
+	console.log(`    provider calls: ${provider.calls}, tool executions: ${tool.executions}`);
+	ok(seen.some(m => m.includes('VERBATIM')), 'the reasoning loop was detected and named');
+	ok(seen.some(m => m.includes('[skipped] your reasoning repeated')),
+		'the repeated call was not executed again');
+	ok(seen.some(m => m.includes('patch pushed to gerrit and CI triggered')),
+		'the run went on to finish the requested work instead of stopping');
+	const repeated = tool.commands.filter(c => c.includes('ConvertLayoutOpToLLVM.cpp')).length;
+	ok(repeated < STAGNATION_MIN_REPEATS,
+		`the repeated call was not re-run to the stagnation threshold (ran ${repeated}x)`);
+	ok(!seen.some(m => m.includes('Stopping here')), 'the run never printed the give-up message');
+
+	agent.dispose();
 }
 
 async function testStagnationNudgeKeepsWorking(): Promise<void> {
@@ -712,6 +799,7 @@ async function testGuardGivesUpWithHandoff(): Promise<void> {
 	await testPingPong();
 	await testSameCallLoop();
 	await testStagnationNudgeKeepsWorking();
+	await testReasoningLoopIsBroken();
 	await testRealWorkNotStopped();
 	await testWalkAwayIsRefused();
 	await testWalkAwayAcceptedWhenNotConditional();

@@ -67,9 +67,12 @@ import {
 	toPendingHint,
 } from './agentBtwUndo';
 import {
+	MAX_REASONING_LOOP_ROUNDS,
 	MAX_STAGNATION_NUDGES,
 	MAX_TOTAL_VERIFICATION_ROUNDS,
 	ProgressTracker,
+	isRepeatedReasoning,
+	renderReasoningLoopNudge,
 	stagnationMessage,
 	stagnationNudgeMessage,
 } from './agentProgressGuard';
@@ -1648,6 +1651,14 @@ export class AgentLoop {
 		 * the run is NOT abandoned on the first verdict — see MAX_STAGNATION_NUDGES.
 		 */
 		let stagnationNudges = 0;
+		/**
+		 * Previous step's reasoning, for the cross-step reasoning-loop guard.
+		 * A thinking model that re-emits the same paragraph is continuing its own
+		 * echoed thinking, not reading the tool results — see isRepeatedReasoning.
+		 */
+		let lastReasoning: string | undefined;
+		/** Corrective rounds spent on a cross-step reasoning loop. */
+		let reasoningLoopRounds = 0;
 		// Corrective rounds used after a degenerate reasoning loop produced no answer.
 		let reasoningCorrectionRounds = 0;
 		// Whether any tool has actually been executed this run. Used to keep the
@@ -1961,6 +1972,58 @@ export class AgentLoop {
 					? { tool_calls: response.toolCalls.map(tc => tc.name) }
 					: { final_answer: true },
 			});
+
+			// ---- Cross-step reasoning loop ----
+			// A thinking model that re-emits the SAME reasoning it produced on the
+			// previous step is not thinking: it is continuing its own echoed
+			// paragraph (the thinking-mode API requires reasoning_content to be
+			// passed back on every assistant message). Observed in
+			// session_1797813385597_ds3x31: from step 322 on the reasoning was
+			// byte-identical and the same `git log` ran 24 times; the stagnation
+			// nudge was read ("I need to stop repeating") and ignored, because the
+			// anchor was the model's own reasoning, not the tool result.
+			//
+			// Dropping that reasoning from the context removes the anchor, and the
+			// repeated call is NOT executed again — its result is already above.
+			// Fires on the second identical block, long before the 6-repeat
+			// stagnation threshold, so the loop is broken at its cause.
+			const reasoningNow = response.reasoningContent || '';
+			const hasToolCalls = !!response.toolCalls && response.toolCalls.length > 0;
+			if ((hasToolCalls || !response.content.trim())
+				&& isRepeatedReasoning(lastReasoning, reasoningNow)
+				&& reasoningLoopRounds < MAX_REASONING_LOOP_ROUNDS) {
+				reasoningLoopRounds++;
+				this._noteSignal('reasoning-loop',
+					`cross-step repeat: ${reasoningNow.length} chars, ${countRepeatedReasoningLines(reasoningNow)} lines`, stepCount);
+				// Remove the anchor: every assistant message whose reasoning repeats
+				// this one (the current step included) loses its reasoning_content.
+				// The API accepts an empty field, so the history stays valid.
+				this._context.dropReasoningContent(m =>
+					m.role === MessageRole.Assistant && isRepeatedReasoning(reasoningNow, m.reasoningContent));
+				// Answer every tool_call_id of this step without running the call: an
+				// unanswered id is a 400 on the next request, and the repeated call
+				// cannot produce anything new.
+				for (const tc of response.toolCalls ?? []) {
+					const skippedMsg = createMessage(MessageRole.Tool,
+						'[skipped] your reasoning repeated the previous step verbatim, so this call was not run again — ' +
+						'its result is already in the conversation. Take a DIFFERENT action.',
+						{ toolCallId: tc.id });
+					this._context.addMessage(skippedMsg);
+					this._onDidReceiveMessage.fire(skippedMsg);
+				}
+				const firstCall = response.toolCalls?.[0];
+				const repeatedCommand = firstCall
+					? `${firstCall.name}(${JSON.stringify(firstCall.arguments).slice(0, 300)})`
+					: undefined;
+				const loopMsg = createMessage(MessageRole.User,
+					renderReasoningLoopNudge(reasoningLoopRounds, MAX_REASONING_LOOP_ROUNDS, repeatedCommand));
+				this._context.addMessage(loopMsg);
+				this._onDidReceiveMessage.fire(loopMsg);
+				this._stepRecords.push(stepRecord);
+				stepCount++;
+				continue;
+			}
+			lastReasoning = reasoningNow;
 
 			if (!response.toolCalls || response.toolCalls.length === 0) {
 				// No tool calls — agent thinks it's done.
