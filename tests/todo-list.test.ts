@@ -199,14 +199,21 @@ console.log('\n[todo] tool behaviour');
 }
 
 {
+	// 11 logged rejections ("at most one task may be in_progress (got 2)") came
+	// from runs that really had two tracks open — one background job and one
+	// foreground step. This deployment keeps the list the model wrote instead of
+	// throwing the whole plan away and charging a retry round-trip for it.
 	const list = new TodoList();
 	const tool = new TodoWriteTool(list);
-	const bad = await tool.execute({
+	const parallel = await tool.execute({
 		todos: [{ content: 'a', status: 'in_progress' }, { content: 'b', status: 'in_progress' }],
 	});
-	eq(bad.success, false, 'an invalid list fails instead of being silently fixed');
-	ok((bad.error ?? '').includes('in_progress'), 'the error names the offending constraint');
-	eq(list.isEmpty, true, 'a rejected write does not touch the existing list');
+	ok(parallel.success, 'several in_progress items are accepted, not rejected');
+	eq(list.items.length, 2, 'the write is stored instead of dropped');
+	eq(list.items[1].status, 'in_progress', 'both active items keep the status the model wrote');
+	ok((parallel.output ?? '').includes('2 in progress'), 'the confirmation states the real active count');
+	ok((parallel.output ?? '').includes('a') && (parallel.output ?? '').includes('b'),
+		'the confirmation names every active item');
 }
 
 {

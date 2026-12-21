@@ -11,9 +11,13 @@
  *      per-item edit or delete, so the model always states the whole plan and can
  *      never leave a stale half-deleted list behind;
  *    - `content` must be non-empty and unique, otherwise the call is rejected;
- *    - at most one item may be `in_progress` (this CLI runs one task at a time, so
- *      "several in progress" could not be true anyway — dsh makes this a
- *      deployment choice, `allowParallelInProgress`).
+ *    - at most one item may be `in_progress` is the GUIDANCE the tool description
+ *      gives, not a write-time rejection: dsh makes the limit a deployment choice
+ *      (`allowParallelInProgress`) and this deployment allows it, because runs do
+ *      have two tracks open (a background job plus the foreground step). The
+ *      14-day task logs hold 11 writes rejected with "at most one task may be
+ *      in_progress (got 2)"; each one dropped the model's whole plan, left the
+ *      displayed checklist stale and cost a retry step + tool call.
  *
  *  The host renders the checklist after every write (see `formatTodoList`), which
  *  is what makes progress visible in the terminal.
@@ -43,10 +47,12 @@ const GLYPH: Record<TodoStatus, string> = {
 /**
  * Validate the model's raw list and canonicalize it.
  *
- * Mirrors dsh's `toTodoList`: trimmed non-empty unique content, known status, and
- * exactly one `in_progress` at most. Rejection is a FAILURE result rather than a
- * silent fix-up — a model that thinks it wrote "3 items, 2 in progress" must not be
- * told the write succeeded.
+ * Mirrors dsh's `toTodoList`: trimmed non-empty unique content, known status, and —
+ * with `allowParallel` off, the default for serial embedders — exactly one
+ * `in_progress` at most. Rejection is a FAILURE result rather than a silent fix-up:
+ * a model that thinks it wrote "3 items, 2 in progress" must not be told the write
+ * succeeded. `TodoWriteTool` passes `allowParallel`, so a list that says "2 in
+ * progress" is stored and answered as written instead of being dropped.
  */
 export function canonicalizeTodos(raw: unknown, allowParallel = false): ITodoItem[] {
 	if (!Array.isArray(raw)) {
@@ -144,8 +150,8 @@ export class TodoList {
 
 export class TodoWriteTool extends AgentTool {
 	readonly name = 'todo_write';
-	// The active-status clause is the only part that varies with configuration;
-	// this CLI is serial, so it asks for exactly one active item.
+	// Asks for one active item (plan hygiene), while `execute()` still accepts a
+	// write that names more — the description is a nudge, not a validator.
 	readonly description =
 		'Record and update a task list to plan multi-step work and show progress; skip it for '
 		+ 'trivial single-step tasks. Add one todo per concrete step before you start. '
@@ -191,7 +197,7 @@ export class TodoWriteTool extends AgentTool {
 
 		let todos: ITodoItem[];
 		try {
-			todos = canonicalizeTodos(args.todos);
+			todos = canonicalizeTodos(args.todos, true);
 		} catch (err) {
 			return this.failure(toolCallId, `invalid todos: ${(err as Error).message}`);
 		}
@@ -204,11 +210,13 @@ export class TodoWriteTool extends AgentTool {
 			return this.success(toolCallId, 'Cleared the task list.');
 		}
 		const remaining = todos.filter(t => t.status !== 'completed').length;
-		const active = todos.find(t => t.status === 'in_progress');
+		const active = todos.filter(t => t.status === 'in_progress');
 		return this.success(
 			toolCallId,
 			`Task list updated: ${summarizeTodos(todos)}.`
-			+ (active ? ` Current: ${active.content}` : '')
+			+ (active.length === 1
+				? ` Current: ${active[0].content}`
+				: active.length > 1 ? ` In progress: ${active.map(t => t.content).join('; ')}` : '')
 			+ (remaining === 0 ? ' All steps are complete.' : ''),
 		);
 	}
