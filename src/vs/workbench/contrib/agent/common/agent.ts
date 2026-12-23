@@ -874,12 +874,20 @@ export class AgentLoop {
 	 *
 	 * Special commands:
 	 *   "/btw cancel" or "/btw abort" — cancels the currently running tool immediately.
+	 *
+	 * `options.classifyText` lets the caller classify on the user's own words while
+	 * injecting a larger payload: an attached file inlined into the hint must not
+	 * be able to flip the intent regexes (a log containing "改为" is data, not a
+	 * redirect), but the model still needs the full hint text.
 	 */
-	async injectBtwHint(hint: string): Promise<IBtwOutcome> {
+	async injectBtwHint(hint: string, options: { classifyText?: string } = {}): Promise<IBtwOutcome> {
 		const trimmed = (hint || '').trim();
 		if (!trimmed) return { kind: 'ignored' };
 
-		const intent = classifyBtwIntent(trimmed);
+		const classifySource = options.classifyText !== undefined
+			? options.classifyText.trim()
+			: trimmed;
+		const intent = classifyBtwIntent(classifySource);
 
 		// Explicit stop command.
 		if (intent === 'cancel') {
@@ -903,12 +911,14 @@ export class AgentLoop {
 		}
 
 		// Ambiguous: ask the evaluator when one is available and a task is running.
-		const evaluator = this._resolveBtwEvaluator();
+		// With an attachment-only hint there are no words to judge, and sending an
+		// empty instruction to the evaluator would just burn a call.
+		const evaluator = classifySource.length > 0 ? this._resolveBtwEvaluator() : undefined;
 		if (evaluator && this._isRunning) {
 			let verdict;
 			try {
 				verdict = await this._withBtwTimeout(
-					evaluator(trimmed, this._runningTaskContext()),
+					evaluator(classifySource, this._runningTaskContext()),
 					this._btwEvaluationTimeoutMs,
 				);
 			} catch (err) {

@@ -516,6 +516,53 @@ REPL 支持三种多行输入方式（`readline` 本身是"一行一个事件"�
 > 管道输入（`printf '/help\n/tasks\n' | code-agent`）保持"一行一条命令"的
 > 语义不变，不受粘贴聚合影响。
 
+#### 拖拽 / 粘贴附件：文件内容直接进提示词
+
+终端**不会**把拖进来的文件传给你，它只是把**路径**打进 tty。code-agent 现在会
+识别这个路径、把文件内容作为一个带标签的 `<attachment>` 块内联进提示词，
+普通提示词和 `/btw <hint>` 都支持：
+
+```
+Agent> 帮我看看 /Users/me/err.log 为什么挂了
+[ATTACH] /Users/me/err.log — text, 42 lines, 1.2 KB (content inlined)
+[USER] 帮我看看 [attachment: /Users/me/err.log] 为什么挂了
+
+<attachment path="/Users/me/err.log" kind="text" bytes="1234" lines="42" truncated="false">
+…文件内容…
+</attachment>
+```
+
+- **支持终端实际打出来的所有写法**（借鉴 codex `clipboard_paste.rs::normalize_pasted_path`）：
+  裸路径 `/Users/me/a.log`、反斜杠转义空格 `/Users/me/My\ File.pdf`
+  （macOS Terminal / iTerm2）、引号 `'/Users/me/My File.pdf'`（Konsole / Windows
+  Terminal）、`file:///home/me/My%20File.pdf`（GNOME Terminal）、`~/…`、`./…`。
+- **单独拖一个路径**（没有别的话）就能跑：以前这种输入以 `/` 开头，会被当成未知
+  斜杠命令 `REFUSED`；现在会替换成 `[attachment: …]`，正常作为提示词发送。
+- **目录**拖进来 → 内联目录列表（200 项上限）。**二进制/图片** → 只内联元数据
+  （类型、字节数），不把字节丢进上下文。
+- **大文件有上限**：单文件最多内联 16000 字符（头 10000 + 尾 5000，中间给出
+  精确省略量）；超过 512 KiB 的文件只读头尾窗口，并提示可用
+  `read_file` 的 offset/limit 继续读。
+- **重复展开是 no-op**：`<attachment>` 块内和 `[attachment: …]` 占位符里的路径
+  不会被再次扫描（否则文件内容里的 `/usr/bin/…` 会被误当成拖拽）。
+- **`/btw` 的意图判定只看你自己的话**：附件内容里出现「改为」之类的词，不会让
+  这条提示被误判成"取代任务"。
+
+**SSH 连到远端机器时**（最常见也最痛的情况）：拖进来的路径是**本地**机器的路径，
+远端进程读不到。此时 REPL 会明确说明原因并给出可直接复制的命令，而不是让你
+自己去想：
+
+```
+[ATTACH] /Users/me/My Shot.png not found on this host — nothing attached.
+[ATTACH] this is an SSH session (from 10.0.0.7): a path dropped into the terminal is a LOCAL path, this host cannot read it.
+[ATTACH]   copy it over, then drop the remote path:  scp '/Users/me/My Shot.png' ronghua@devhost:/tmp/
+[ATTACH]   or send the text directly:  ssh ronghua@devhost 'code-agent -' < '/Users/me/My Shot.png'   (or paste the content — a bracketed paste becomes ONE prompt)
+[ATTACH] nothing was sent — the dropped path is not readable on this host.
+```
+
+如果输入里**只有**读不到的拖拽路径，这一轮不会发给模型（避免浪费一次推理）。
+批量模式同样生效：`code-agent --batch /tmp/report.log` 会内联该文件。
+
 #### 中途干预 `/btw`：提示 vs. 取代任务
 
 agent 运行中发送 `/btw <指令>` 时会先**判断这条指令与正在执行的任务是否冲突**：

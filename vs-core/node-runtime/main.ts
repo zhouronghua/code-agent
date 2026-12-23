@@ -74,6 +74,15 @@ import {
 	MULTI_LINE_COMPOSE_TERMINATOR,
 	MULTI_LINE_PASTE_WINDOW_MS,
 } from '../../src/vs/workbench/contrib/agent/common/agentMultiLineInput';
+import {
+	expandAttachments,
+	createFsFileProbe,
+	describeAttachment,
+	isCommandLine,
+	missingAttachmentNotice,
+	sshSessionInfo,
+	IAttachmentExpansion,
+} from '../../src/vs/workbench/contrib/agent/common/agentAttachments';
 import { formatTodoList } from '../../src/vs/workbench/contrib/agent/common/tools/todoWrite';
 import { NodeFileService } from './nodeFileService';
 import { NodeSearchService } from './nodeSearchService';
@@ -124,10 +133,73 @@ const REPL_COMMAND_HELP = [
 	'',
 	'Multi-line input:        paste a block (sent as ONE task), or end a line with \\',
 	'                         to continue on the next line',
+	'Attachments:             drag a file into the terminal (or paste its path) —',
+	'                         its content is inlined into the prompt / /btw hint',
 ];
 
 function log(color: string, prefix: string, msg: string) {
 	console.log(`${color}${C.bold}[${prefix}]${C.reset} ${msg}`);
+}
+
+/**
+ * Terminal attachments — a dragged / pasted file path becomes prompt content.
+ *
+ * Every terminal emulator inserts the dropped file's PATH into the tty (bare,
+ * backslash-escaped, quoted, or as a `file://` URI), never the file itself. The
+ * pure parser in `agentAttachments.ts` normalises those spellings, reads what
+ * exists on this host, and inlines it as an `<attachment>` block; this module
+ * only prints what happened and threads the result through the REPL.
+ */
+const attachmentProbe = createFsFileProbe();
+
+/** Log attached files, and guidance for dropped paths this host cannot read. */
+function reportAttachments(expansion: IAttachmentExpansion): void {
+	for (const a of expansion.attached) {
+		log(C.cyan, 'ATTACH', `${a.path} — ${describeAttachment(a)}`);
+	}
+	if (expansion.missing.length === 0) return;
+
+	const ssh = sshSessionInfo(process.env);
+	// A path typed inside a sentence that simply is not here is ordinary prose
+	// (e.g. "check /etc/foo") — stay quiet. A DROPPED path (quoted / escaped /
+	// file://), a path-only input, or any miss inside an SSH session is worth
+	// explaining, because over SSH the path is on the user's own machine.
+	const worthExplaining = expansion.onlyPaths
+		|| expansion.missing.some(m => m.unambiguous)
+		|| ssh !== undefined;
+	if (!worthExplaining) return;
+
+	for (const line of missingAttachmentNotice({
+		missing: expansion.missing,
+		ssh,
+		hostname: nodeOs.hostname(),
+		user: process.env.USER || process.env.LOGNAME || 'user',
+	})) {
+		log(C.yellow, 'ATTACH', line);
+	}
+}
+
+/**
+ * Expand dropped/pasted file paths in one prompt or `/btw` hint.
+ *
+ * `prompt` is what goes to the model; `text` is the user's own words (with
+ * `[attachment: …]` placeholders) and is what `/btw` intent classification must
+ * use, so inlined file content cannot flip the supersede/hint decision.
+ * `suppressed` is true when the input carried NOTHING but unreadable dropped
+ * paths — the caller then skips the turn instead of asking the model about a
+ * path that is known not to exist here.
+ */
+function expandInputAttachments(input: string): { prompt: string; text: string; suppressed: boolean } {
+	const expansion = expandAttachments(input, attachmentProbe);
+	reportAttachments(expansion);
+	const suppressed = expansion.attached.length === 0
+		&& expansion.missing.length > 0
+		&& expansion.onlyPaths;
+	if (suppressed) {
+		log(C.dim, 'ATTACH', 'nothing was sent — the dropped path is not readable on this host.');
+		return { prompt: '', text: '', suppressed: true };
+	}
+	return { prompt: expansion.prompt, text: expansion.text, suppressed: false };
 }
 
 function expandHomePath(p: string): string {
@@ -1151,6 +1223,18 @@ function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions) {
 async function runParallelMode(tasks: string[], resolved: ResolvedConfig, memoryOverride?: 'on' | 'off', opts?: CLIOptions) {
 	const { config, llmProvider, toolRegistry, checkpointManager, memoryClient } = await createServices(resolved, memoryOverride, opts);
 
+	// Each parallel task goes through the same attachment expansion as a REPL
+	// prompt, so `--parallel "/tmp/a.log" "analyse /tmp/b.csv"` inlines both files.
+	const prepared = tasks
+		.map(t => expandInputAttachments(t))
+		.filter(r => !r.suppressed && r.prompt.trim().length > 0)
+		.map(r => r.prompt);
+	if (prepared.length === 0) {
+		console.error(`${C.red}[PARALLEL]${C.reset} no task left: every input was an unreadable dropped path`);
+		return;
+	}
+	tasks = prepared;
+
 	console.log(`\n${C.bold}${C.magenta}=== Parallel Agent Mode ===${C.reset}`);
 	console.log(`${C.dim}Running ${tasks.length} tasks concurrently (max 4)${C.reset}\n`);
 
@@ -1238,9 +1322,20 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 		return;
 	}
 
-	const task = opts.tasks.join(' ').trim();
-	if (!task) {
+	const rawTask = opts.tasks.join(' ').trim();
+	if (!rawTask) {
 		console.error(`${C.red}[BATCH]${C.reset} no task provided; usage: code-agent --batch "task"`);
+		releaseLock?.();
+		await teardownLog();
+		process.exitCode = 2;
+		return;
+	}
+	// A batch task can name a file to read (`code-agent --batch /tmp/report.log`);
+	// inlining it saves the agent a tool call and matches the REPL gesture.
+	const expandedTask = expandInputAttachments(rawTask);
+	const task = expandedTask.prompt;
+	if (!task) {
+		console.error(`${C.red}[BATCH]${C.reset} no task provided: the only input was a dropped path that is not readable on this host`);
 		releaseLock?.();
 		await teardownLog();
 		process.exitCode = 2;
@@ -1865,7 +1960,8 @@ async function main() {
 	console.log(`${C.dim}Tip: /btw <hint> works any time (even while running). Conflicting instructions (e.g. "基于最新版本重新执行") auto-cancel the running tool/plan and pivot; /btw cancel aborts the current tool${C.reset}`);
 	console.log(`${C.dim}Tip: control commands (/mode, /tasks, /sessions, /save, /help, exit) run IMMEDIATELY even while a task runs — no need to wait${C.reset}`);
 	console.log(`${C.dim}Tip: press Tab to auto-complete commands like /resume, /mode, /profile, /skill${C.reset}`);
-	console.log(`${C.dim}Tip: multi-line input — paste a block (sent as ONE task), or end a line with \\ to continue; bare /btw opens a multi-line hint block ended by "."${C.reset}\n`);
+	console.log(`${C.dim}Tip: multi-line input — paste a block (sent as ONE task), or end a line with \\ to continue; bare /btw opens a multi-line hint block ended by "."${C.reset}`);
+	console.log(`${C.dim}Tip: drag a file into the terminal (or paste its path) and its content is inlined into the prompt — /btw hints too${C.reset}\n`);
 
 	let agentIsRunning = false;
 	const bufferedLines: string[] = [];
@@ -2025,8 +2121,10 @@ async function main() {
 			if (decision.route === 'btw') {
 				const hint = next.slice(4).trim();
 				if (hint && hint !== 'cancel' && hint !== 'abort') {
-					log(C.magenta, 'BTW', `Buffered hint as prompt: "${hint.substring(0, 80)}${hint.length > 80 ? '...' : ''}"`);
-					await runAgentTask(hint);
+					const expanded = expandInputAttachments(hint);
+					if (expanded.suppressed) continue;
+					log(C.magenta, 'BTW', `Buffered hint as prompt: "${oneLine(expanded.text, 80)}"`);
+					await runAgentTask(expanded.prompt);
 				}
 				continue;
 			}
@@ -2442,11 +2540,16 @@ async function main() {
 				if (hint === 'cancel' || hint === 'abort') {
 					log(C.yellow, 'BTW', 'No agent currently running. Use /btw cancel while agent is running to abort a tool.');
 				} else {
-					log(C.magenta, 'BTW', `Direct prompt: "${oneLine(hint)}"`);
-					// Run through the serialized wrapper so lines typed while this
-					// prompt runs are still routed (and buffered) correctly.
-					await runAgentTask(hint);
-					await drainBufferedLines();
+					// Idle `/btw` is a direct prompt, so dropped files in the hint are
+					// inlined exactly as they are for a plain prompt.
+					const expanded = expandInputAttachments(hint);
+					if (!expanded.suppressed) {
+						log(C.magenta, 'BTW', `Direct prompt: "${oneLine(expanded.text)}"`);
+						// Run through the serialized wrapper so lines typed while this
+						// prompt runs are still routed (and buffered) correctly.
+						await runAgentTask(expanded.prompt);
+						await drainBufferedLines();
+					}
 				}
 			} else {
 				log(C.yellow, 'BTW', 'Usage: /btw <your hint>  or  /btw cancel  (to abort current tool)');
@@ -2495,17 +2598,22 @@ async function main() {
 				: 'No tool currently running to cancel');
 			return;
 		}
+		// Dropped/pasted files in a `/btw` hint are inlined like a normal prompt.
+		// `classifyText` stays the user's own words, so a log that happens to
+		// contain "改为" cannot turn a hint into a task supersede.
+		const expanded = expandInputAttachments(hint);
+		if (expanded.suppressed) return;
 		// Classify first: an instruction that replaces the running task aborts the
 		// in-flight tool call and drops the plan, instead of being queued behind a
 		// long build/poll.
-		const outcome = await agentLoop.injectBtwHint(hint);
+		const outcome = await agentLoop.injectBtwHint(expanded.prompt, { classifyText: expanded.text });
 		if (outcome.kind === 'superseded') {
-			log(C.magenta, 'BTW', `Task superseded — ${outcome.toolCancelled ? 'aborted the running tool and ' : ''}pivoting to: "${oneLine(hint, 80)}"`);
+			log(C.magenta, 'BTW', `Task superseded — ${outcome.toolCancelled ? 'aborted the running tool and ' : ''}pivoting to: "${oneLine(expanded.text, 80)}"`);
 			if (outcome.reason) log(C.dim, 'BTW', `reason: ${outcome.reason}`);
 		} else if (outcome.kind === 'cancelled') {
 			log(C.magenta, 'BTW', 'Cancelling current tool execution...');
 		} else {
-			log(C.magenta, 'BTW', `Hint injected: "${oneLine(hint)}"`);
+			log(C.magenta, 'BTW', `Hint injected: "${oneLine(expanded.text)}"`);
 		}
 	};
 
@@ -2514,7 +2622,24 @@ async function main() {
 	 * finished `/btw` multi-line hint).
 	 */
 	const dispatchInput = async (input: string): Promise<void> => {
-		const trimmed = input.trim();
+		let trimmed = input.trim();
+
+		// ---- Dragged / pasted file paths become prompt content ----
+		// Done BEFORE classification for two reasons:
+		//   1. a dropped absolute path starts with `/`, which the router would read
+		//      as an unknown slash command and refuse;
+		//   2. the inlined content must travel with the prompt either way (new task
+		//      or queued behind the running one).
+		// Command lines are skipped: `/task /tmp/log` keeps its argument untouched
+		// and `/btw …` expands its hint inside handleBtw (only the hint is prompt).
+		if (trimmed && !isCommandLine(trimmed)) {
+			const expanded = expandInputAttachments(trimmed);
+			if (expanded.suppressed) {
+				displayPrompt();
+				return;
+			}
+			trimmed = expanded.prompt;
+		}
 
 		// ---- Agent is running: /btw steers it, safe control commands run NOW,
 		//      real prompts queue, unsafe commands are refused out loud ----
