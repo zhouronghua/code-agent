@@ -1,8 +1,8 @@
 # 终端拖拽附件（drag & drop attachment）
 
-> 状态：已实现（0.3.91 拖拽识别 / 0.3.92 剪贴板桥接）。
+> 状态：已实现（0.3.91 拖拽识别 / 0.3.92 剪贴板桥接 / 0.3.93 大段粘贴落盘）。
 > 代码：`src/vs/workbench/contrib/agent/common/agentAttachments.ts`（本机文件 → 附件）、
-> `agentClipboardAttachment.ts`（跨 SSH 的剪贴板传输 + 本地命令提示），
+> `agentClipboardAttachment.ts`（跨 SSH 的剪贴板传输 + 本地命令提示 + 大粘贴命名），
 > 接入：`vs-core/node-runtime/main.ts`，单测：`tests/attachments.test.ts`、
 > `tests/clipboard-attachment.test.ts`，PTY 端到端：`tests/e2e-attach-pty.py`。
 
@@ -123,17 +123,35 @@ PowerShell，POSIX → sh）给出的三条路子：
 仍作为大文件与纯文本场景的备选打印出来。trzsz/ZMODEM（tssh、MobaXterm、Tabby 自带）
 是社区另一条现成路径，但会抢 tty，code-agent 不内置，只在文档里说明。
 
+### 3.5 零本地命令：大段文本粘贴落盘（`LARGE_PASTE_ATTACH_MIN_CHARS`）
+
+剪贴板桥接需要用户在本地跑一行 base64 命令。不想跑命令时，文本文件还有一条完全
+不需要本地工具的路：**在编辑器里 Ctrl+A/C，在 REPL 里 Ctrl+V**。多行粘贴本来就聚合
+成一条输入（0.3.x 多行输入机制），`expandInputAttachments()` 在路径扫描之前判断长度：
+
+- `input.length < 16000` → 行为不变（一条提示词原样发送）；
+- `>= 16000`（`LARGE_PASTE_ATTACH_MIN_CHARS`，等于附件内联预算）
+  → `savePastedBlock()` 写到 `$(tmpdir)/code-agent-uploads/paste-<ts>-<hash8>.<ext>`
+  （`.html` 由文本嗅探决定，其余 `.txt`），再走普通附件流程：
+  头 10000 + 尾 5000 字符内联 + **远端真实路径**，模型可以 `read_file`/`grep` 补齐中段。
+
+实测 151 KB 的 HTML 报告粘贴：一条任务、文件落盘成 `paste-…html`、prompt 约 30 KB
+（含上下文），中段确实没进上下文但可通过路径读取。
+
+**限制**：只有文本能走这条路——终端不会把剪贴板里的图片/PDF 字节送进 pty。
+
 ## 4. 验证
 
 ```bash
 npm run typecheck
 npm run test:attachments                                     # 127 项断言
-npm run test:clipboard                                       # 63 项断言（剪贴板桥接）
+npm run test:clipboard                                       # 72 项断言（剪贴板桥接 + 大粘贴）
 npm run test:multiline && npm run test:repl && npm run test:btw && npm run test:btw-undo
-npm run build && CLI_JS=build/agent-cli.js python3 tests/e2e-attach-pty.py   # 真 PTY 6 个场景
+npm run build && CLI_JS=build/agent-cli.js python3 tests/e2e-attach-pty.py   # 真 PTY 7 个场景
 ```
 
 PTY 场景覆盖：裸拖路径当提示词（回归：以前是 REFUSED）、句子里带路径、
 `/btw <路径>`、拖入不存在的路径不发请求、粘贴 `data:` URI 落盘成 `.html` 附件、
-粘贴裸 base64 落盘成附件。手工还验了带空格的 `/tmp/…/My\ File.txt`（反斜杠转义）与
-`SSH_CONNECTION` 下 Windows 路径（`E:\…\report.html`）的 PowerShell 提示文案。
+粘贴裸 base64 落盘成附件、**20 KB 文本粘贴落盘成 `paste-…` 附件且中段没进上下文**。
+手工还验了带空格的 `/tmp/…/My\ File.txt`（反斜杠转义）、`SSH_CONNECTION` 下 Windows
+路径（`E:\…\report.html`）的 PowerShell 提示文案，以及 151 KB HTML 粘贴。

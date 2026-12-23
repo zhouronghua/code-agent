@@ -193,7 +193,31 @@ export function guessUploadExtension(mime: string | undefined, bytes: Buffer): s
 	if (/^<!doctype html/i.test(head) || /^<html[\s>]/i.test(head)) return '.html';
 	if (/^<\?xml[\s>]/i.test(head)) return '.xml';
 	if (mime?.startsWith('text/')) return '.txt';
-	return '.bin';
+	// No mime: a NUL byte in the head means binary, anything else is text. Same
+	// rule as the attachment reader, kept local so the two modules stay acyclic.
+	const sniff = bytes.subarray(0, 8192);
+	for (let i = 0; i < sniff.length; i++) {
+		if (sniff[i] === 0) return '.bin';
+	}
+	return '.txt';
+}
+
+/**
+ * Minimum size of a pasted block that is stored as a file instead of being sent
+ * as raw prompt text.
+ *
+ * Equal to the attachment inline budget (`ATTACHMENT_LIMITS.maxChars`): a paste
+ * bigger than what an attachment can carry is better represented as a real file
+ * on this host (head+tail inlined, the rest reachable with read_file / grep)
+ * than as a giant prompt. Below the threshold nothing changes — a pasted diff or
+ * stack trace stays exactly what it was.
+ */
+export const LARGE_PASTE_ATTACH_MIN_CHARS = 16000;
+
+/** File name for a stored pasted block: `paste-<ts>-<hash8><ext>`. */
+export function suggestPasteFileName(hash8: string, nowMs: number, text: string): string {
+	const ext = guessUploadExtension(undefined, Buffer.from(text.slice(0, 8192), 'utf8'));
+	return `paste-${nowMs}-${hash8}${ext}`;
 }
 
 /** File name for an uploaded payload: `<hash8>-<given name>` or `upload-<ts>-<hash8><ext>`. */

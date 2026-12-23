@@ -22,12 +22,14 @@
 import {
 	CLIPBOARD_BARE_MIN_CHARS,
 	CLIPBOARD_MAX_BYTES,
+	LARGE_PASTE_ATTACH_MIN_CHARS,
 	base64DecodedLength,
 	guessUploadExtension,
 	isBase64Payload,
 	localTransferHints,
 	parseClipboardPayload,
 	sanitizeFileName,
+	suggestPasteFileName,
 	suggestUploadFileName,
 } from 'vs/workbench/contrib/agent/common/agentClipboardAttachment';
 import { missingAttachmentNotice, sshSessionInfo } from 'vs/workbench/contrib/agent/common/agentAttachments';
@@ -174,6 +176,32 @@ eq(guessUploadExtension(undefined, Buffer.from('%PDF-1.7')), '.pdf', 'PDF magic'
 eq(guessUploadExtension(undefined, Buffer.from('<!DOCTYPE html><html>')), '.html', 'HTML sniff');
 eq(guessUploadExtension(undefined, Buffer.from([0x00, 0x01, 0x02, 0x03])), '.bin', 'unknown binary');
 eq(guessUploadExtension('text/plain', Buffer.from('hello')), '.txt', 'text/* falls back to .txt');
+eq(guessUploadExtension(undefined, Buffer.from('plain pasted text\nline two\n')), '.txt',
+	'no mime + readable bytes falls back to .txt (used by the large-paste path)');
+
+// ---------------------------------------------------------------------------
+// 5b. Large pasted text blocks (zero-local-command path)
+// ---------------------------------------------------------------------------
+console.log('\n[clipboard] large pasted text becomes a file');
+
+ok(LARGE_PASTE_ATTACH_MIN_CHARS >= 4096, 'the large-paste threshold is high enough that ordinary pastes are untouched');
+eq(LARGE_PASTE_ATTACH_MIN_CHARS, 16000, 'the threshold equals the attachment inline budget');
+
+eq(suggestPasteFileName('abc12345', 1700000000000, '<!DOCTYPE html><html>x</html>'),
+	'paste-1700000000000-abc12345.html', 'an HTML paste is stored as .html');
+eq(suggestPasteFileName('abc12345', 1700000000000, 'line one\nline two\n'),
+	'paste-1700000000000-abc12345.txt', 'a plain-text paste is stored as .txt');
+eq(suggestPasteFileName('abc12345', 1700000000000, '{"a":1}'),
+	'paste-1700000000000-abc12345.txt', 'JSON text is still text');
+
+{
+	// A paste of a full report must NOT be mistaken for a base64 upload, and the
+	// small-paste path must stay a plain payload miss.
+	const report = '<!DOCTYPE html><html><body>' + 'x'.repeat(20000) + '</body></html>';
+	eq(parseClipboardPayload(report), undefined, 'a big HTML paste is not a clipboard payload');
+	ok(report.length >= LARGE_PASTE_ATTACH_MIN_CHARS, 'and it is over the large-paste threshold');
+	eq(parseClipboardPayload('look at this\n'), undefined, 'a small prose paste stays a prompt');
+}
 
 eq(sanitizeFileName('C:\\tmp\\report.html'), 'report.html', 'a Windows path is reduced to its basename');
 eq(sanitizeFileName('/tmp/a/b.png'), 'b.png', 'a POSIX path is reduced to its basename');

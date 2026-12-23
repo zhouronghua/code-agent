@@ -88,6 +88,8 @@ import {
 import {
 	parseClipboardPayload,
 	suggestUploadFileName,
+	suggestPasteFileName,
+	LARGE_PASTE_ATTACH_MIN_CHARS,
 	IClipboardPayload,
 } from '../../src/vs/workbench/contrib/agent/common/agentClipboardAttachment';
 import { formatTodoList } from '../../src/vs/workbench/contrib/agent/common/tools/todoWrite';
@@ -220,6 +222,23 @@ function expandInputAttachments(input: string): { prompt: string; text: string; 
 		return { prompt: expansion.prompt, text: expansion.text, suppressed: false };
 	}
 
+	// ---- Large pasted TEXT becomes a real file on this host ----
+	// The zero-local-command path: copy the file's text in an editor on the user's
+	// machine and paste it here. Over the attachment budget a raw prompt would only
+	// bloat the context, so the block is stored like a clipboard upload and attached
+	// (head+tail inlined, the rest reachable with read_file / grep). Pastes below
+	// the threshold keep their old meaning — one pasted block is one prompt.
+	if (input.length >= LARGE_PASTE_ATTACH_MIN_CHARS) {
+		const saved = savePastedBlock(input);
+		if (saved) {
+			const expansion = expandAttachments(saved, attachmentProbe);
+			const first = expansion.attached[0];
+			log(C.cyan, 'ATTACH', `large paste (${input.length} chars) → ${saved}`
+				+ `${first ? ` — ${describeAttachment(first)}` : ''}`);
+			return { prompt: expansion.prompt, text: expansion.text, suppressed: false };
+		}
+	}
+
 	const expansion = expandAttachments(input, attachmentProbe);
 	reportAttachments(expansion);
 	const suppressed = expansion.attached.length === 0
@@ -234,6 +253,26 @@ function expandInputAttachments(input: string): { prompt: string; text: string; 
 
 /** Directory that receives files pasted over the clipboard bridge. */
 const CLIPBOARD_UPLOAD_DIR = nodePath.join(nodeOs.tmpdir(), 'code-agent-uploads');
+
+/**
+ * Store one large pasted text block as a real file on THIS host.
+ *
+ * Same directory as the clipboard uploads: both are "bytes that came in over the
+ * terminal and were turned into a file the agent can read with its own tools".
+ */
+function savePastedBlock(text: string): string | undefined {
+	try {
+		fs.mkdirSync(CLIPBOARD_UPLOAD_DIR, { recursive: true });
+		const hash8 = nodeCrypto.createHash('sha1').update(text, 'utf8').digest('hex').slice(0, 8);
+		const name = suggestPasteFileName(hash8, Date.now(), text);
+		const full = nodePath.join(CLIPBOARD_UPLOAD_DIR, name);
+		fs.writeFileSync(full, text, 'utf8');
+		return full;
+	} catch (err: any) {
+		log(C.red, 'ATTACH', `could not save the pasted block to ${CLIPBOARD_UPLOAD_DIR}: ${err?.message ?? err}`);
+		return undefined;
+	}
+}
 
 /**
  * Write one clipboard payload to a real file on THIS host.

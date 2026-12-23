@@ -593,6 +593,23 @@ Ask> E:\code\vrtl\round_058_b06_maxbytes32\report\report.html
 > 如果本地终端本身支持 ZMODEM / trzsz（如 tssh、MobaXterm、Tabby），`trz` 是另一条
 > 现成的搬运路径；code-agent 没有内置它（它会抢 tty），这里只做说明。
 
+**④ 零本地命令：直接把文件内容当文本粘贴**（文本类文件，最接近 Claude Code 的"直接粘贴"）
+
+懒得开 PowerShell 时：在本地编辑器里 `Ctrl+A`、`Ctrl+C`，在 REPL 里直接 `Ctrl+V`。
+多行粘贴本来就是**一条**提示词；如果粘贴内容**超过 16000 字符**（= 附件内联预算），
+它会被当成一个文件块处理——落盘到远端、模型只拿到头 10000 + 尾 5000 字符 + 路径：
+
+```
+Ask> <把 150 KB 的 report.html 全文粘进来>
+[ATTACH] large paste (151317 chars) → /tmp/code-agent-uploads/paste-1798008314414-4e5f7aa9.html — text, 2605 lines, 147.8 KB, truncated (content inlined)
+[USER] [attachment: /tmp/code-agent-uploads/paste-1798008314414-4e5f7aa9.html]
+```
+
+模型看到头尾 + 一个**真实存在于远端**的路径，中间部分用 `read_file` / `grep`
+自己翻。16000 字符以下的粘贴行为不变（一条提示词原样发送）。
+限制：只有**文本**能这么搬（终端不会把剪贴板里的图片字节送进 pty，截图/PDF 还是
+得走 ①②③ 或本地粘贴）。单次粘贴几十万字符会走 pty 传输，慢一些但可用。
+
 如果输入里**只有**读不到的拖拽路径，这一轮不会发给模型（避免浪费一次推理）。
 批量模式同样生效：`code-agent --batch /tmp/report.log` 会内联该文件。
 
