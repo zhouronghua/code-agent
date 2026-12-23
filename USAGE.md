@@ -548,17 +548,50 @@ Agent> 帮我看看 /Users/me/err.log 为什么挂了
 - **`/btw` 的意图判定只看你自己的话**：附件内容里出现「改为」之类的词，不会让
   这条提示被误判成"取代任务"。
 
-**SSH 连到远端机器时**（最常见也最痛的情况）：拖进来的路径是**本地**机器的路径，
-远端进程读不到。此时 REPL 会明确说明原因并给出可直接复制的命令，而不是让你
-自己去想：
+**SSH 连到远端机器时**（最常见也最痛的情况）：拖进来的路径是**本地**机器的路径
+（例如 Windows 上的 `E:\code\vrtl\...\report.html`），远端进程读不到——终端只送了
+路径字符串，没有任何终端协议能替你搬文件。此时 REPL 会说明原因，并给出**三条真的
+能用**的路子（按路径形态给 PowerShell 还是 POSIX 语法）：
 
 ```
-[ATTACH] /Users/me/My Shot.png not found on this host — nothing attached.
+Ask> E:\code\vrtl\round_058_b06_maxbytes32\report\report.html
+[ATTACH] E:\...\report.html not found on this host — nothing attached.
 [ATTACH] this is an SSH session (from 10.0.0.7): a path dropped into the terminal is a LOCAL path, this host cannot read it.
-[ATTACH]   copy it over, then drop the remote path:  scp '/Users/me/My Shot.png' ronghua@devhost:/tmp/
-[ATTACH]   or send the text directly:  ssh ronghua@devhost 'code-agent -' < '/Users/me/My Shot.png'   (or paste the content — a bracketed paste becomes ONE prompt)
+[ATTACH] bring it over with the clipboard (paste the result back here — it is uploaded to this host):
+[ATTACH]   [Convert]::ToBase64String([IO.File]::ReadAllBytes('E:\...\report.html')) | Set-Clipboard
+[ATTACH] or scp it, then drop the remote path:  scp 'E:\...\report.html' ronghua@devhost:/tmp/
+[ATTACH] or stream its text:  Get-Content -Raw 'E:\...\report.html' | ssh ronghua@devhost 'code-agent -'
 [ATTACH] nothing was sent — the dropped path is not readable on this host.
 ```
+
+**① 剪贴板桥接（推荐，任何终端都能用，零额外软件）**：在你自己的机器上跑那条
+一行命令把文件 base64 放进剪贴板，然后在 REPL 里**直接粘贴**（Ctrl+V）。粘贴进来的
+内容会被识别为上传载荷，写到**远端这台机器**的 `$(tmpdir)/code-agent-uploads/`
+下（`<hash8>-<原文件名>` 或 `upload-<ts>-<hash8>.<ext>`），再作为一个普通附件内联
+进提示词，同时给出真实路径（agent 后续可以用 `read_file` 或任何工具继续处理它）：
+
+```
+[ATTACH] clipboard payload (1.2 MB, base64) → /tmp/code-agent-uploads/a11d8356-report.html — text, 2.3 KB, 240 lines (content inlined)
+```
+
+- 识别形态：`data:<mime>[;name=<文件名>];base64,<载荷>`（整个输入），或**整段裸
+  base64**（≥256 字符、严格字母表）。散文永远不会被误判；非 base64 的普通粘贴
+  照旧当提示词。
+- 想保留文件名，用 data URI 形式（`name=` 会用作文件名）：
+  `"data:text/html;name=report.html;base64," + [Convert]::ToBase64String([IO.File]::ReadAllBytes('E:\...\report.html')) | Set-Clipboard`
+- 上限 8 MiB（解码后）；更大的文件请走 ② `scp`。粘贴本身会走 pty，几 MB 的
+  base64 粘进去会慢，几十上百 KB 是最舒服的区间。
+- 二进制（截图/PDF/zip 等）也会落盘成真实文件，附件块只给元数据（不解字节进上下文），
+  agent 可以在远端用对应工具处理。
+
+**② `scp`**：文件大、或者本来就要留在远端时用；scp 完再拖远端路径即可。
+
+**③ 直接把文本灌进来**：`ssh … 'code-agent -' < file`（PowerShell 用
+`Get-Content -Raw … | ssh …`），或者干脆复制文本后在 REPL 里粘贴（多行粘贴本来就是
+一条提示词）。
+
+> 如果本地终端本身支持 ZMODEM / trzsz（如 tssh、MobaXterm、Tabby），`trz` 是另一条
+> 现成的搬运路径；code-agent 没有内置它（它会抢 tty），这里只做说明。
 
 如果输入里**只有**读不到的拖拽路径，这一轮不会发给模型（避免浪费一次推理）。
 批量模式同样生效：`code-agent --batch /tmp/report.log` 会内联该文件。

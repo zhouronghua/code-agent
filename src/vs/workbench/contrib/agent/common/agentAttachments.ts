@@ -54,6 +54,7 @@ import * as nodeFs from 'node:fs';
 import * as nodeOs from 'node:os';
 import * as nodePath from 'node:path';
 import { retainResult, safeSlice } from './agentResultRetention';
+import { localTransferHints } from './agentClipboardAttachment';
 
 /** What an attachment turned out to be. */
 export type AttachmentKind = 'text' | 'directory' | 'binary';
@@ -636,8 +637,10 @@ export interface IMissingNoticeInput {
  * Human-readable notice(s) for dropped paths that do not exist on this host.
  *
  * Over SSH this is the whole point of the feature: the dragged path is a LOCAL
- * path, so the notice says that and prints the two commands that actually work —
- * `scp` the file over, or stream its text through the open connection.
+ * path, so the notice says that and then prints the ladder that actually moves it
+ * across — clipboard base64 (works in every terminal), `scp`, or streaming the
+ * text through the already-open connection. The command flavour follows the path
+ * (PowerShell for `E:\…`, POSIX otherwise).
  */
 export function missingAttachmentNotice(input: IMissingNoticeInput): string[] {
 	const lines: string[] = [];
@@ -648,17 +651,13 @@ export function missingAttachmentNotice(input: IMissingNoticeInput): string[] {
 	if (!input.ssh || paths.length === 0) return lines;
 
 	const from = input.ssh.clientIp ? ` (from ${input.ssh.clientIp})` : '';
-	const target = `${input.user}@${input.hostname}`;
 	const first = paths[0];
-	const base = nodePath.basename(first);
-	const remoteDir = `/tmp`;
 	lines.push(
 		`this is an SSH session${from}: a path dropped into the terminal is a LOCAL path, this host cannot read it.`,
-		`  copy it over, then drop the remote path:  scp '${first}' ${target}:${remoteDir}/`,
-		`  or send the text directly:  ssh ${target} 'code-agent -' < '${first}'   (or paste the content — a bracketed paste becomes ONE prompt)`,
+		...localTransferHints({ localPath: first, hostname: input.hostname, user: input.user }),
 	);
 	if (paths.length > 1) {
-		lines.push(`  (${paths.length} missing paths; the example uses ${base})`);
+		lines.push(`  (${paths.length} missing paths; the example uses ${nodePath.basename(first)})`);
 	}
 	return lines;
 }

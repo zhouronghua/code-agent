@@ -11,7 +11,10 @@ inserts when a file is dropped (the file's PATH):
   2. a path inside a sentence must inline the content into the SAME request;
   3. `/btw <path>` (idle) must inline it too;
   4. a dropped path that does not exist here must NOT burn a model round: the
-     REPL explains and sends nothing.
+     REPL explains and sends nothing;
+  5. a data: URI pasted from the clipboard (mime + name) is written to a real
+     file on THIS host and attached — the SSH/local-file bridge;
+  6. a bare base64 blob (>= 256 chars) is recognised the same way.
 
 Usage:
     CLI_JS=build/agent-cli.js python3 tests/e2e-attach-pty.py
@@ -26,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REQUESTS = []
@@ -271,6 +275,37 @@ check(len(REQUESTS) == 0, 'no model round was burned on an unreadable dropped pa
       f'{len(REQUESTS)} request(s)')
 check('not found on this host' in raw, 'the REPL said the path is not on this host')
 check('nothing was sent' in raw, 'the REPL said nothing was sent')
+
+# ---------------------------------------------------------------------------
+print('\n' + '=' * 78)
+print('TEST 5: a data: URI pasted from the clipboard becomes a real file here')
+print('=' * 78)
+reset()
+html = '<html><body>UPLOAD_MARKER_HTML</body></html>'
+payload = 'data:text/html;name=report.html;base64,' + base64.b64encode(html.encode()).decode()
+raw = run_session([(3.0, (payload + '\r').encode())], wait=9)
+show_requests()
+text = all_request_text()
+check('UPLOAD_MARKER_HTML' in text, 'the decoded payload reached the model')
+check('<attachment path="' in text and 'kind="text"' in text,
+      'it arrived as a normal text attachment')
+check('clipboard payload' in raw, 'the REPL logged the clipboard upload')
+check('report.html' in raw, 'the given file name was kept')
+check('.html' in text, 'the upload landed on a .html path inside this host')
+
+# ---------------------------------------------------------------------------
+print('\n' + '=' * 78)
+print('TEST 6: a bare base64 blob (no data: URI) is uploaded too')
+print('=' * 78)
+reset()
+bare_text = ('BARE_MARKER_LINE\n' * 20)  # base64 > 256 chars
+bare = base64.b64encode(bare_text.encode()).decode()
+check(len(bare) >= 256, f'the fixture is long enough ({len(bare)} chars)')
+raw = run_session([(3.0, (bare + '\r').encode())], wait=9)
+show_requests()
+check('BARE_MARKER_LINE' in all_request_text(), 'the bare blob was decoded and attached')
+check('clipboard payload' in raw, 'the REPL logged the upload')
+check('/code-agent-uploads/' in raw, 'the file was written under the uploads dir')
 
 # ---------------------------------------------------------------------------
 print()

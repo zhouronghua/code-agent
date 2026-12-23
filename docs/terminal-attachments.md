@@ -1,8 +1,10 @@
 # 终端拖拽附件（drag & drop attachment）
 
-> 状态：已实现（0.3.91）。代码：`src/vs/workbench/contrib/agent/common/agentAttachments.ts`，
-> 接入：`vs-core/node-runtime/main.ts`，单测：`tests/attachments.test.ts`，
-> PTY 端到端：`tests/e2e-attach-pty.py`。
+> 状态：已实现（0.3.91 拖拽识别 / 0.3.92 剪贴板桥接）。
+> 代码：`src/vs/workbench/contrib/agent/common/agentAttachments.ts`（本机文件 → 附件）、
+> `agentClipboardAttachment.ts`（跨 SSH 的剪贴板传输 + 本地命令提示），
+> 接入：`vs-core/node-runtime/main.ts`，单测：`tests/attachments.test.ts`、
+> `tests/clipboard-attachment.test.ts`，PTY 端到端：`tests/e2e-attach-pty.py`。
 
 ## 1. 问题：终端拖拽只是"打路径"
 
@@ -79,35 +81,59 @@
 | `handleBtw()` / 空闲 `/btw <hint>` / 队列里的 `/btw` | 只展开 hint；`injectBtwHint(hint, { classifyText })` 用**用户自己的话**判 intent，附件内容不参与（否则日志里一个「改为」就会把提示判成 supersede） |
 | `--batch` / `--parallel` | 同样展开（`code-agent --batch /tmp/report.log`） |
 | 只有读不到的拖拽路径 | 直接不发送（`suppressed`），避免白烧一轮推理 |
+| 剪贴板载荷（`data:` URI / 裸 base64） | 在 `expandInputAttachments()` **最前面**判定（先于路径扫描，避免 base64 里的 `/` 被当成路径），写盘后按普通附件处理 |
 
-### 3.4 SSH：本地路径问题
+### 3.4 SSH：本地路径问题 + 剪贴板桥接
 
 `sshSessionInfo(process.env)` 读 `SSH_CONNECTION` / `SSH_CLIENT` / `SSH_TTY`。路径在本机
-不存在，且（是拖拽形态 / 纯路径输入 / 处于 SSH 会话）时打印：
+不存在，且（是拖拽形态 / 纯路径输入 / 处于 SSH 会话）时打印按路径形态（Windows →
+PowerShell，POSIX → sh）给出的三条路子：
 
 ```
-[ATTACH] /Users/me/My Shot.png not found on this host — nothing attached.
+[ATTACH] E:\code\vrtl\round_058_b06_maxbytes32\report\report.html not found on this host — nothing attached.
 [ATTACH] this is an SSH session (from 10.0.0.7): a path dropped into the terminal is a LOCAL path, this host cannot read it.
-[ATTACH]   copy it over, then drop the remote path:  scp '/Users/me/My Shot.png' ronghua@devhost:/tmp/
-[ATTACH]   or send the text directly:  ssh ronghua@devhost 'code-agent -' < '/Users/me/My Shot.png'   (or paste the content — a bracketed paste becomes ONE prompt)
+[ATTACH] bring it over with the clipboard (paste the result back here — it is uploaded to this host):
+[ATTACH]   [Convert]::ToBase64String([IO.File]::ReadAllBytes('E:\...\report.html')) | Set-Clipboard
+[ATTACH] or scp it, then drop the remote path:  scp 'E:\...\report.html' ronghua@devhost:/tmp/
+[ATTACH] or stream its text:  Get-Content -Raw 'E:\...\report.html' | ssh ronghua@devhost 'code-agent -'
 ```
 
-（`scp` 的目标主机取 `os.hostname()` + `$USER`，按实际 ssh 别名替换即可。）
+**诚实边界**：SSH 会话里远端进程没有任何通道去 `open()` 本地文件——终端只送了路径
+字符串，没有任何终端协议替你搬字节，远端也通常无法反向连回笔记本（没 sshd、没凭据、
+可能还没路由）。唯一确定能跨边界的东西是**用户自己的剪贴板**（粘贴 = pty 上的字节）。
 
-**诚实边界**：SSH 会话里远端进程没有任何通道去读本地文件——终端只送了路径字符串。
-所以这里能做的只有：**本机存在就内联**（同一路径、或 NFS/共享 home 场景直接可用）、
-**不存在就把原因和两条真正可行的命令说清楚**（`scp` 过来 / `ssh … 'code-agent -' < file`
-复用现有连接，或直接粘贴文本——多行粘贴本来就是一条提示词）。
+所以真实的解法是 **clipboard bridge**（`agentClipboardAttachment.ts`）：
+
+1. 用户在本地跑那条一行命令，把文件 base64 放进剪贴板
+   （Windows：`[Convert]::ToBase64String([IO.File]::ReadAllBytes('E:\…')) | Set-Clipboard`;
+   macOS/Linux：`base64 '…' | pbcopy` / `| xclip -selection clipboard`）。
+2. 在 REPL 里粘贴 —— 粘贴内容作为字节流到达远端，`parseClipboardPayload()` 只认两种
+   形态：整段 `data:<mime>[;name=…];base64,<载荷>`，或整段**裸 base64**
+   （≥256 紧凑字符、严格字母表、长度 4 的倍数）。散文永远不会被误判；非 base64 的
+   普通粘贴照旧当提示词（多行粘贴本来就是一个 prompt）。
+3. `saveClipboardUpload()` 解码后写到 `os.tmpdir()/code-agent-uploads/`
+   （`<hash8>-<给定文件名>` 或 `upload-<ts>-<hash8><ext>`，扩展名按 mime → magic →
+   文本嗅探推导），然后**当成一个普通本机文件**再走 `expandAttachments()`：
+   文本内联进提示词，二进制只给元数据，但**文件已经真实存在于远端**，agent 可以用
+   `read_file` 或任何工具继续处理它。
+4. 上限 8 MiB（解码前先用算术长度拦截，不会真的解开超大载荷）；超限会明确拒绝并
+   建议走 `scp`。
+
+其余两条路（`scp` 过来 / `ssh … 'code-agent -' < file` 或 `Get-Content -Raw … | ssh …`）
+仍作为大文件与纯文本场景的备选打印出来。trzsz/ZMODEM（tssh、MobaXterm、Tabby 自带）
+是社区另一条现成路径，但会抢 tty，code-agent 不内置，只在文档里说明。
 
 ## 4. 验证
 
 ```bash
 npm run typecheck
 npm run test:attachments                                     # 127 项断言
+npm run test:clipboard                                       # 63 项断言（剪贴板桥接）
 npm run test:multiline && npm run test:repl && npm run test:btw && npm run test:btw-undo
-npm run build && CLI_JS=build/agent-cli.js python3 tests/e2e-attach-pty.py   # 真 PTY 4 个场景
+npm run build && CLI_JS=build/agent-cli.js python3 tests/e2e-attach-pty.py   # 真 PTY 6 个场景
 ```
 
 PTY 场景覆盖：裸拖路径当提示词（回归：以前是 REFUSED）、句子里带路径、
-`/btw <路径>`、拖入不存在的路径不发请求。手工还验了带空格的
-`/tmp/…/My\ File.txt`（反斜杠转义）与 `SSH_CONNECTION` 下的提示文案。
+`/btw <路径>`、拖入不存在的路径不发请求、粘贴 `data:` URI 落盘成 `.html` 附件、
+粘贴裸 base64 落盘成附件。手工还验了带空格的 `/tmp/…/My\ File.txt`（反斜杠转义）与
+`SSH_CONNECTION` 下 Windows 路径（`E:\…\report.html`）的 PowerShell 提示文案。

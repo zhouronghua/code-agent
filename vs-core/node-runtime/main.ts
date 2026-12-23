@@ -24,6 +24,7 @@
 import * as readline from 'node:readline';
 import * as nodePath from 'node:path';
 import * as nodeOs from 'node:os';
+import * as nodeCrypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { URI } from '../base/common/uri';
 import { resolvePromptWithStdin } from './cliPrompt';
@@ -78,11 +79,17 @@ import {
 	expandAttachments,
 	createFsFileProbe,
 	describeAttachment,
+	formatBytes,
 	isCommandLine,
 	missingAttachmentNotice,
 	sshSessionInfo,
 	IAttachmentExpansion,
 } from '../../src/vs/workbench/contrib/agent/common/agentAttachments';
+import {
+	parseClipboardPayload,
+	suggestUploadFileName,
+	IClipboardPayload,
+} from '../../src/vs/workbench/contrib/agent/common/agentClipboardAttachment';
 import { formatTodoList } from '../../src/vs/workbench/contrib/agent/common/tools/todoWrite';
 import { NodeFileService } from './nodeFileService';
 import { NodeSearchService } from './nodeSearchService';
@@ -190,6 +197,29 @@ function reportAttachments(expansion: IAttachmentExpansion): void {
  * path that is known not to exist here.
  */
 function expandInputAttachments(input: string): { prompt: string; text: string; suppressed: boolean } {
+	// ---- Clipboard upload bridge (the SSH case) ----
+	// A file on the user's own machine cannot be read from here, but its bytes CAN
+	// travel through the paste: the local one-liner printed by the SSH notice puts
+	// base64 (or a data: URI) on the clipboard, the paste brings it to this host,
+	// and we write it to a real file that is then attached like any other.
+	// Checked BEFORE path scanning: a base64 blob full of `/` must never be
+	// mistaken for a dropped path.
+	const clip = parseClipboardPayload(input);
+	if (clip?.kind === 'too-large') {
+		log(C.yellow, 'ATTACH', `clipboard payload too large: ${formatBytes(clip.decodedBytes)} decoded `
+			+ `(limit ${formatBytes(clip.limit)}) — nothing was sent; use scp for a file this big.`);
+		return { prompt: '', text: '', suppressed: true };
+	}
+	if (clip?.kind === 'payload') {
+		const saved = saveClipboardUpload(clip.payload);
+		if (!saved) return { prompt: '', text: '', suppressed: true };
+		const expansion = expandAttachments(saved, attachmentProbe);
+		const first = expansion.attached[0];
+		log(C.cyan, 'ATTACH', `clipboard payload (${formatBytes(clip.payload.bytes.length)}, ${clip.payload.form}) `
+			+ `→ ${saved}${first ? ` — ${describeAttachment(first)}` : ''}`);
+		return { prompt: expansion.prompt, text: expansion.text, suppressed: false };
+	}
+
 	const expansion = expandAttachments(input, attachmentProbe);
 	reportAttachments(expansion);
 	const suppressed = expansion.attached.length === 0
@@ -200,6 +230,29 @@ function expandInputAttachments(input: string): { prompt: string; text: string; 
 		return { prompt: '', text: '', suppressed: true };
 	}
 	return { prompt: expansion.prompt, text: expansion.text, suppressed: false };
+}
+
+/** Directory that receives files pasted over the clipboard bridge. */
+const CLIPBOARD_UPLOAD_DIR = nodePath.join(nodeOs.tmpdir(), 'code-agent-uploads');
+
+/**
+ * Write one clipboard payload to a real file on THIS host.
+ *
+ * Returns the path, or `undefined` after logging why it could not be written
+ * (a read-only tmpdir must not crash the REPL or silently lose the payload).
+ */
+function saveClipboardUpload(payload: IClipboardPayload): string | undefined {
+	try {
+		fs.mkdirSync(CLIPBOARD_UPLOAD_DIR, { recursive: true });
+		const hash8 = nodeCrypto.createHash('sha1').update(payload.bytes).digest('hex').slice(0, 8);
+		const name = suggestUploadFileName(payload, hash8, Date.now());
+		const full = nodePath.join(CLIPBOARD_UPLOAD_DIR, name);
+		fs.writeFileSync(full, payload.bytes);
+		return full;
+	} catch (err: any) {
+		log(C.red, 'ATTACH', `could not save the clipboard payload to ${CLIPBOARD_UPLOAD_DIR}: ${err?.message ?? err}`);
+		return undefined;
+	}
 }
 
 function expandHomePath(p: string): string {
