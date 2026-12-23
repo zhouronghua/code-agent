@@ -40,6 +40,7 @@ import {
 	selectFileLines,
 	validateEditArgs,
 	validateWriteArgs,
+	closestEditMatch,
 } from 'vs/workbench/contrib/agent/common/tools/fileToolContracts';
 import { ReadFileTool } from 'vs/workbench/contrib/agent/common/tools/readFile';
 import { EditFileTool } from 'vs/workbench/contrib/agent/common/tools/editFile';
@@ -207,6 +208,48 @@ console.log('\n[file] write_file argument validation');
 }
 
 // ---------------------------------------------------------------------------
+// 3b. closestEditMatch — the hint an unmatched edit_file returns
+// ---------------------------------------------------------------------------
+console.log('\n[file] closestEditMatch');
+
+{
+	// The real 14-day failure (task_1797963454285_goj7ct): the model guessed a
+	// partial import block, so the exact match failed and it had to re-read the
+	// file before retrying. The hint must point at the block it was aiming at.
+	const file = [
+		'import {',
+		'\tIAgentConfig,',
+		'\tMessageRole,',
+		'\tcreateMessage,',
+		"} from '../common/agentModels';",
+		'',
+		'const x = 1;',
+	].join('\n');
+	const hint = closestEditMatch(file, "import {\n\tMessageRole,\n\tcreateMessage,\n} from '../common/agentModels';\n");
+	ok(!!hint, 'a partial block still finds the region it belongs to');
+	eq(hint?.line, 1, 'the hint points at the first line of the block');
+	ok(!!hint && hint.text.includes('\tIAgentConfig,'), 'the hint shows the real text, including the line the model missed');
+	ok(!!hint && hint.text.includes("} from '../common/agentModels';"), 'the hint shows the whole region');
+}
+
+{
+	const hint = closestEditMatch('alpha\nbeta\ngamma\n', 'zzz\nqqq\n');
+	eq(hint, undefined, 'an unrelated old_string gets no misleading hint');
+}
+
+{
+	// One shared line out of eight is not a match: a lone "a" must not drag the
+	// hint to a random region of the file.
+	const hint = closestEditMatch('a\nb\nc\nd\ne\nf\ng\nh\n', 'a\nx1\nx2\nx3\nx4\nx5\nx6\nx7\n');
+	eq(hint, undefined, 'a needle that is mostly unrelated gets no hint');
+}
+
+{
+	const hint = closestEditMatch('', 'anything');
+	eq(hint, undefined, 'an empty file gets no hint');
+}
+
+// ---------------------------------------------------------------------------
 // 4. the tools, against a real temp file
 // ---------------------------------------------------------------------------
 async function toolTests(): Promise<void> {
@@ -266,6 +309,23 @@ async function toolTests(): Promise<void> {
 		eq(res.success, true, 'a well-formed edit succeeds');
 		eq(fs.readFileSync(file, 'utf-8'), 'one\nTWO\nthree\n', 'the replacement is applied');
 		ok(!!res.diff, 'the display-only diff is still produced');
+	}
+
+	// (e2) an unmatched old_string names the closest region instead of a dead end
+	{
+		const file = path.join(dir, 'hint.txt');
+		const original = 'import {\n\tAlpha,\n\tBeta,\n} from "./m";\n';
+		fs.writeFileSync(file, original, 'utf-8');
+		const res = await editTool.execute({
+			path: file,
+			old_string: 'import {\n\tBeta,\n} from "./m";',
+			new_string: 'import {\n\tBeta,\n\tGamma,\n} from "./m";',
+			_toolCallId: 'e4',
+		});
+		eq(res.success, false, 'a non-matching old_string is still a FAILED call');
+		ok(/Closest match at line 1/.test(res.error || ''), 'the error names the closest line');
+		ok(/\tAlpha,/.test(res.error || ''), 'the error shows the real text the model has to copy');
+		eq(fs.readFileSync(file, 'utf-8'), original, 'the file is untouched');
 	}
 
 	// (f) write_file with a missing content names the field

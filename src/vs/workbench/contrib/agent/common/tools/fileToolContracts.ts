@@ -109,6 +109,60 @@ export function selectFileLines(text: string, offset?: number, limit?: number): 
 	};
 }
 
+/** Where the file text most resembles an `old_string` that did not match. */
+export interface IEditMissHint {
+	/** 1-based line number where the closest region starts. */
+	line: number;
+	/** The actual text of that region, exactly as it appears in the file. */
+	text: string;
+}
+
+/**
+ * Locate the region of `text` that most resembles `oldString`.
+ *
+ * WHY THIS EXISTS. `edit_file` requires an exact match, and the 14-day task logs
+ * hold 10 `old_string not found` failures — each one followed by a `read_file`
+ * round-trip before the edit was retried (task_1797963454285_goj7ct: failed
+ * edit at step 60, read_file at 61, edit at 62). The model had guessed the text
+ * (a partial import block, a re-indented snippet) and the bare "make sure it
+ * matches exactly" error gave it nothing to correct against, so the only way
+ * back was to re-read the whole file.
+ *
+ * The score is the number of distinct non-empty `old_string` lines that appear
+ * (whitespace-trimmed) inside a window of the file, so a needle that is a
+ * SUBSET of a larger block — the common shape — still finds that block. Returns
+ * `undefined` when the file shares too little with the needle: a hint pointing
+ * at an unrelated region is worse than no hint.
+ */
+export function closestEditMatch(text: string, oldString: string, maxLines = 12): IEditMissHint | undefined {
+	const fileLines = splitLines(text);
+	const needleLines = splitLines(oldString).map(l => l.trim()).filter(l => l.length > 0);
+	if (fileLines.length === 0 || needleLines.length === 0) return undefined;
+
+	const needleSet = new Set(needleLines);
+	const windowSize = Math.min(fileLines.length, needleLines.length + 4);
+	let bestStart = -1;
+	let bestScore = 0;
+	for (let start = 0; start < fileLines.length; start++) {
+		const end = Math.min(fileLines.length, start + windowSize);
+		const seen = new Set<string>();
+		for (let i = start; i < end; i++) {
+			const line = fileLines[i].trim();
+			if (needleSet.has(line)) seen.add(line);
+		}
+		if (seen.size > bestScore) {
+			bestScore = seen.size;
+			bestStart = start;
+		}
+	}
+	// Half the needle's distinct lines must be present, so a single shared line
+	// (a lone "}" or "return;") cannot drag the hint to a random region.
+	if (bestStart < 0 || bestScore < Math.max(1, Math.ceil(needleSet.size * 0.5))) return undefined;
+
+	const end = Math.min(fileLines.length, bestStart + Math.min(windowSize, maxLines));
+	return { line: bestStart + 1, text: fileLines.slice(bestStart, end).join('\n') };
+}
+
 /** A validated `edit_file` call. */
 export interface IEditArgs {
 	path: string;

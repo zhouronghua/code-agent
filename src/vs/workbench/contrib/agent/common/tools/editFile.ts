@@ -9,7 +9,7 @@ import { IFileService } from 'vs/platform/files/common/files';
 import { IToolResult, IToolDiff } from 'vs/workbench/services/agent/common/agentModels';
 import { AgentTool } from '../agentTools';
 import { buildToolDiff } from '../agentDiff';
-import { validateEditArgs } from './fileToolContracts';
+import { validateEditArgs, closestEditMatch } from './fileToolContracts';
 
 export class EditFileTool extends AgentTool {
 	readonly name = 'edit_file';
@@ -65,7 +65,14 @@ export class EditFileTool extends AgentTool {
 			const occurrences = text.split(oldString).length - 1;
 
 			if (occurrences === 0) {
-				return this.failure(toolCallId, `old_string not found in ${path}. Make sure it matches exactly including whitespace.`);
+				// A miss used to be a dead end: the model had to re-read the whole
+				// file before it could retry (10 such round-trips in the 14-day
+				// task logs). Show the region it was aiming at instead.
+				const hint = closestEditMatch(text, oldString);
+				const hintText = hint
+					? `\nClosest match at line ${hint.line} — copy this text exactly and retry (no need to re-read the file):\n${hint.text}`
+					: '';
+				return this.failure(toolCallId, `old_string not found in ${path}. Make sure it matches exactly including whitespace.${hintText}`);
 			}
 
 			if (!replaceAll && occurrences > 1) {
