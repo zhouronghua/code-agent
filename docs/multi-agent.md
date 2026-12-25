@@ -56,8 +56,14 @@ In the interactive REPL, every prompt goes through the same 3-slot workflow by
 default (one work item → 1 worker + 2 reviewers). The last terminal row is a
 **pinned footer** (status + prompt + input) that agent output can never scroll
 away; in the multi-agent split-screen TUI the same row is the input line, and
-anything typed there is queued as a new work item for the next round
-(`/quit` cancels after the current round).
+anything typed there is queued as a new work item for the next round.
+
+**Leaving the multi-agent TUI**: `exit` / `quit` / `q` (and their `/exit`,
+`/quit` forms) or **Ctrl+C** cancel the run and leave immediately — they do not
+wait for the current round to finish. The in-flight slot AgentLoops are
+cancelled, the alternate screen is restored, and the process exits (0 for the
+exit words, 130 for Ctrl+C). When the workflow was started from the REPL, the
+same keys cancel the run and hand the screen back to the REPL prompt.
 
 `works.json`:
 

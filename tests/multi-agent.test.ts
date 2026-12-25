@@ -20,6 +20,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
+import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import {
 	AgentEnvironment,
@@ -530,26 +531,27 @@ console.log('\n[7] TUI layout');
 	ok(narrow.includes('agent-1 [WORKING w1]') && narrow.includes('agent-3 [IDLE]'), 'narrow layout still shows all panes');
 }
 
+/** Minimal TTY-ish output stream for the TUI tests. */
+class FakeStream {
+	isTTY = true;
+	columns = 120;
+	rows = 30;
+	output = '';
+	private _handlers = new Map<string, Array<() => void>>();
+	write(s: string): boolean { this.output += s; return true; }
+	on(ev: string, fn: () => void): void {
+		const list = this._handlers.get(ev) || [];
+		list.push(fn);
+		this._handlers.set(ev, list);
+	}
+	off(ev: string, fn: () => void): void {
+		const list = this._handlers.get(ev) || [];
+		this._handlers.set(ev, list.filter(f => f !== fn));
+	}
+}
+
 console.log('\n[7b] MultiAgentTui controller');
 {
-	class FakeStream {
-		isTTY = true;
-		columns = 120;
-		rows = 30;
-		output = '';
-		private _handlers = new Map<string, Array<() => void>>();
-		write(s: string): boolean { this.output += s; return true; }
-		on(ev: string, fn: () => void): void {
-			const list = this._handlers.get(ev) || [];
-			list.push(fn);
-			this._handlers.set(ev, list);
-		}
-		off(ev: string, fn: () => void): void {
-			const list = this._handlers.get(ev) || [];
-			this._handlers.set(ev, list.filter(f => f !== fn));
-		}
-	}
-
 	// TTY: split-screen active, alternate screen entered/exited.
 	const stream = new FakeStream();
 	const tui = new MultiAgentTui({
@@ -591,6 +593,99 @@ console.log('\n[7b] MultiAgentTui controller');
 	eq(fallback.length, 1, 'fallback logger called');
 	eq(fallback[0].name, 'agent-2', 'fallback carries the agent name');
 	eq(fallback[0].line, 'plain line', 'fallback carries the line');
+}
+
+console.log('\n[7d] MultiAgentTui: Ctrl+C reaches the owner instead of killing the input row');
+{
+	class FakeInput extends EventEmitter {
+		isTTY = true;
+		setRawMode(): this { return this; }
+		resume(): this { return this; }
+		pause(): this { return this; }
+		write(): boolean { return true; }
+	}
+
+	// With an owner handler: Ctrl+C calls it and readline stays open (the old
+	// bug was readline silently closing the interface, leaving a dead input row
+	// while the workflow kept running).
+	const stream = new FakeStream();
+	const input = new FakeInput();
+	let interrupts = 0;
+	const tui = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 1,
+		out: stream as any,
+		input: input as any,
+		onInterrupt: () => { interrupts++; },
+	});
+	tui.start();
+	input.emit('keypress', '\x03', { ctrl: true, name: 'c' });
+	eq(interrupts, 1, 'Ctrl+C calls onInterrupt');
+	ok(!(tui as any)._rl?.closed, 'readline is not closed by Ctrl+C (the owner decides)');
+	tui.stop();
+
+	// Without an owner handler: restore the terminal, then re-raise SIGINT so
+	// the process-level handler (or the default kill) still ends the run.
+	const stream2 = new FakeStream();
+	const input2 = new FakeInput();
+	const tui2 = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 1,
+		out: stream2 as any,
+		input: input2 as any,
+	});
+	tui2.start();
+	let raised = 0;
+	const onSig = () => { raised++; };
+	process.on('SIGINT', onSig);
+	input2.emit('keypress', '\x03', { ctrl: true, name: 'c' });
+	await new Promise(r => setTimeout(r, 50));
+	process.removeListener('SIGINT', onSig);
+	eq(raised, 1, 'no handler → SIGINT re-raised on the process');
+	ok(stream2.output.includes('\x1b[?1049l'), 'terminal restored before re-raising SIGINT');
+}
+
+console.log('\n[7e] orchestrator.cancel() aborts in-flight work (no review / finalize)');
+{
+	const root = tmpRoot('cancel');
+	let releaseWork: (() => void) | undefined;
+	let cancelCalls = 0;
+	const runners: FakeRunner[] = [];
+	const orchestrator = new MultiAgentOrchestrator({
+		agentCount: 3,
+		maxReviewRounds: 3,
+		isolation: dirSpec(root),
+		runnerFactory: (slot) => {
+			const r = new FakeRunner(slot, {
+				work: async (id) => {
+					await new Promise<void>(res => { releaseWork = res; });
+					return { summary: `done ${id}`, success: true };
+				},
+			});
+			runners.push(r);
+			return r;
+		},
+		onCancel: () => { cancelCalls++; },
+	});
+	const runPromise = orchestrator.run([work('w1')]);
+	while (!releaseWork) await new Promise(r => setTimeout(r, 5));
+	orchestrator.queueWork(work('w2'));
+	orchestrator.cancel();
+	eq(cancelCalls, 1, 'cancel() notifies the owner so slot loops can be aborted');
+	releaseWork!();
+	const result = await runPromise;
+	eq(result.results.length, 1, 'queued work is dropped and the round ends');
+	eq(result.results[0].status, 'failed', 'cancelled work is not approved');
+	eq(result.results[0].error, 'Cancelled', 'cancelled work carries the Cancelled error');
+	ok(runners.every(r => r.reviewCalls.length === 0), 'no review after cancel');
+	ok(runners.every(r => r.finalizeCalls.length === 0), 'no finalize after cancel');
+	fs.rmSync(root, { recursive: true, force: true });
 }
 
 console.log('\n[7c] orchestrator emits review-start / finalize-start');

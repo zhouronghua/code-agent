@@ -206,10 +206,26 @@ export async function captureWorkspaceDiff(env: AgentEnvironment): Promise<strin
 // ---------------------------------------------------------------------------
 
 export class AgentLoopSlotRunner implements IAgentSlotRunner {
+	/** The loop of the prompt currently in flight (cancelled by `cancel()`). */
+	private _activeLoop?: AgentLoop;
+	/** Set by `cancel()`: no new prompt is started after this point. */
+	private _cancelled = false;
+
 	constructor(
 		private readonly _slot: { index: number; name: string; environment: AgentEnvironment },
 		private readonly _options: IAgentLoopRunnerOptions,
 	) { }
+
+	/**
+	 * Abort the slot: cancel the in-flight AgentLoop and refuse any further
+	 * prompt. Without this, `MultiAgentOrchestrator.cancel()` only stops after
+	 * the current round — which is minutes of LLM calls away, so the user sees
+	 * "exit" do nothing.
+	 */
+	cancel(): void {
+		this._cancelled = true;
+		try { this._activeLoop?.cancel(); } catch { /* best effort */ }
+	}
 
 	private _log(message: string): void {
 		this._options.onLog?.(this._slot.index, this._slot.name, message);
@@ -226,6 +242,7 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 	 * workspace + environment. Returns the final assistant text.
 	 */
 	private async _runPrompt(prompt: string, mode: AgentMode): Promise<{ text: string; error?: string }> {
+		if (this._cancelled) return { text: '', error: 'Cancelled' };
 		const env = this._slot.environment;
 		const fileService = new NodeFileService();
 		const searchService = new NodeSearchService();
@@ -260,12 +277,14 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 		}
 
 		try {
+			this._activeLoop = loop;
 			await loop.run(prompt);
 			const last = [...loop.context.messages]
 				.reverse()
 				.find(m => m.role === MessageRole.Assistant && m.content && m.content.trim());
 			return { text: last?.content || '', error: loop.lastTaskError };
 		} finally {
+			this._activeLoop = undefined;
 			loop.dispose();
 			modeManager.dispose();
 		}

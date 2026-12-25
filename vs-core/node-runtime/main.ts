@@ -1657,6 +1657,23 @@ async function runMultiAgentMode(
 	// back to plain logs when stdout is not a TTY or --no-tui is passed.
 	let orchestrator: MultiAgentOrchestrator | undefined;
 	let queuedCount = 0;
+	// Runners are kept so `cancel()` can abort the in-flight AgentLoops: the
+	// orchestrator alone only stops after the current round, which is minutes
+	// of LLM calls away — the user sees "exit" do nothing.
+	const runners: AgentLoopSlotRunner[] = [];
+	// Immediate exit. `exit` / Ctrl+C must leave the multi-agent state NOW, not
+	// after the current round: `requestExit` cancels the run and resolves the
+	// race below, so the caller stops waiting on `orchestrator.run()`.
+	let exiting = false;
+	let resolveExit: ((sig: { code: number; message: string }) => void) | undefined;
+	const exitRequest = new Promise<{ code: number; message: string }>(r => { resolveExit = r; });
+	const requestExit = (code: number, message: string) => {
+		if (exiting) return;
+		exiting = true;
+		orchestrator?.cancel();
+		tui.setFooter(message);
+		resolveExit?.({ code, message });
+	};
 	const tui = new MultiAgentTui({
 		enabled: !opts.noTui,
 		agentCount: ma.agents,
@@ -1667,9 +1684,8 @@ async function runMultiAgentMode(
 		onSubmit: (line: string) => {
 			const text = line.trim();
 			if (!text) return;
-			if (text === '/quit' || text === 'exit' || text === 'quit') {
-				orchestrator?.cancel();
-				tui.setFooter('cancelling after the current round…');
+			if (EXIT_WORDS.has(text)) {
+				requestExit(0, 'exit — cancelling the multi-agent run');
 				return;
 			}
 			// Any other line becomes a new work item for the next round.
@@ -1686,6 +1702,9 @@ async function runMultiAgentMode(
 				tui.log(i, `[user] queued ${work.id}: ${work.title}`);
 			}
 		},
+		// Ctrl+C: readline swallows it (it would just close the input row and
+		// leave the workflow running), so the TUI hands it to us.
+		onInterrupt: () => requestExit(130, 'Ctrl+C — cancelling the multi-agent run'),
 	});
 
 	if (!tui.enabled) {
@@ -1701,17 +1720,45 @@ async function runMultiAgentMode(
 		agentCount: ma.agents,
 		maxReviewRounds: opts.maxReviewRounds || ma.maxReviewRounds,
 		isolation,
-		runnerFactory: (slot) => new AgentLoopSlotRunner(slot, {
-			config,
-			provider: llmProvider,
-			extraSystemPrompt,
-			onLog: (slotIndex, _agentName, message) => tui.log(slotIndex, message),
-		}),
+		runnerFactory: (slot) => {
+			const runner = new AgentLoopSlotRunner(slot, {
+				config,
+				provider: llmProvider,
+				extraSystemPrompt,
+				onLog: (slotIndex, _agentName, message) => tui.log(slotIndex, message),
+			});
+			runners.push(runner);
+			return runner;
+		},
 		onEvent: createMultiAgentRenderer(tui),
+		onCancel: () => { for (const r of runners) r.cancel(); },
 	});
 
 	tui.start();
-	const result = await orchestrator.run(works).finally(() => tui.stop());
+	tui.setFooter('enter = queue a work item · exit / Ctrl+C = quit');
+	const runPromise = orchestrator.run(works).finally(() => tui.stop());
+	const outcome = await Promise.race([
+		runPromise.then(result => ({ kind: 'done' as const, result })),
+		exitRequest.then(sig => ({ kind: 'exit' as const, sig })),
+	]);
+	tui.stop();
+	if (outcome.kind === 'exit') {
+		console.log(`\n${C.dim}${outcome.sig.message}${C.reset}`);
+		await flushTracing();
+		if (runOptions.fromRepl) {
+			// Back to the REPL: the cancelled run unwinds on its own (its loops
+			// are cancelled, so it ends within one step) and its late events are
+			// dropped because the TUI is stopped.
+			void runPromise.catch(() => undefined);
+			return;
+		}
+		// In-flight LLM requests / child processes hold the event loop open, so
+		// `process.exitCode` alone would never be reached: force the exit after
+		// a short drain window.
+		holdExit(outcome.sig.code, 300);
+		return;
+	}
+	const result = outcome.result;
 	printMultiAgentResult(result);
 
 	if (opts.batchResult) {

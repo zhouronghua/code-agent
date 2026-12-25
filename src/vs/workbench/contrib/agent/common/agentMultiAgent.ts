@@ -451,6 +451,12 @@ export interface IMultiAgentOptions {
 	isolation: IIsolationSpec;
 	runnerFactory: AgentSlotRunnerFactory;
 	onEvent?: (event: IMultiAgentEvent) => void;
+	/**
+	 * Called by `cancel()` so the owner can abort in-flight slot work (the
+	 * runners' AgentLoops). Without it, cancel only takes effect after the
+	 * current round finishes.
+	 */
+	onCancel?: () => void;
 }
 
 export type IMultiAgentEvent =
@@ -519,6 +525,7 @@ export class MultiAgentOrchestrator {
 	cancel(): void {
 		this._cancelled = true;
 		this._queue = [];
+		try { this._options.onCancel?.(); } catch { /* listener errors never break the run */ }
 	}
 
 	async run(works: readonly IWorkItem[]): Promise<IMultiAgentResult> {
@@ -626,7 +633,7 @@ export class MultiAgentOrchestrator {
 		// assigned a work item in this round.
 		const reviewers = slots.filter(s => s.index !== worker.index);
 
-		while (rounds < this._maxReviewRounds) {
+		while (rounds < this._maxReviewRounds && !this._cancelled) {
 			rounds++;
 			this._emit({
 				type: 'review-start', round: rounds, workId: work.id,
@@ -683,6 +690,13 @@ export class MultiAgentOrchestrator {
 					error: (err as Error).message || String(err),
 				};
 			}
+		}
+
+		if (this._cancelled) {
+			return {
+				work, workerSlot: worker.index, workerName: worker.name,
+				status: 'failed', rounds, verdicts, output, error: 'Cancelled',
+			};
 		}
 
 		if (!approved) {

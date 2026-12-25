@@ -30,6 +30,15 @@ export interface IMultiAgentTuiOptions {
 	fallbackLog?: (agentIndex: number, agentName: string, line: string) => void;
 	/** Called when the user submits a line in the pinned input row. */
 	onSubmit?: (line: string) => void;
+	/**
+	 * Called when the user presses Ctrl+C.
+	 *
+	 * readline in terminal mode swallows Ctrl+C: with no `SIGINT` listener it
+	 * just CLOSES the interface, which leaves the input row dead while the
+	 * workflow keeps running — the exact "cannot exit" symptom. The owner must
+	 * therefore always pass a handler that tears the run down.
+	 */
+	onInterrupt?: () => void;
 }
 
 const MAX_LINES_PER_PANE = 2000;
@@ -111,6 +120,19 @@ export class MultiAgentTui {
 				this._state.input = { prompt: '> ', text: '', cursor: 0 };
 				this._scheduleRender();
 				this._opts.onSubmit?.(line);
+			});
+			// Ctrl+C: readline emits 'SIGINT' only when a listener exists —
+			// without one it silently closes the interface and the workflow
+			// keeps running with a dead input row. Always handle it.
+			this._rl.on('SIGINT', () => {
+				if (this._opts.onInterrupt) {
+					this._opts.onInterrupt();
+					return;
+				}
+				// No owner handler: restore the terminal and let the process-level
+				// SIGINT handler (or the default kill) take over.
+				this.stop();
+				process.kill(process.pid, 'SIGINT');
 			});
 		}
 		this._render();
