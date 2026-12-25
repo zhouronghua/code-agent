@@ -136,6 +136,35 @@ export interface IAgentPlan {
 	currentStep: number;
 }
 
+/**
+ * One work item's state inside a multi-agent run session.
+ *
+ * Stored on the session so a stopped run (`exit` / Ctrl+C) can be resumed from
+ * the breakpoint: works that are not `approved` are re-queued on `--session`.
+ */
+export interface IMultiAgentWorkState {
+	readonly id: string;
+	readonly title: string;
+	readonly description: string;
+	readonly target?: string;
+	readonly repo?: string;
+	readonly branch?: string;
+	readonly status: 'pending' | 'approved' | 'rejected' | 'failed';
+	readonly workerName?: string;
+	readonly rounds?: number;
+	/** Patch file exported by the finalize step (target `none`). */
+	readonly patchFile?: string;
+	readonly error?: string;
+}
+
+/** Multi-agent run state persisted on the session (`--session <id>` resumes it). */
+export interface IMultiAgentSessionState {
+	readonly isolation: { readonly mode: string; readonly rootDir: string };
+	readonly slots: ReadonlyArray<{ readonly index: number; readonly name: string; readonly workspaceDir: string }>;
+	readonly works: ReadonlyArray<IMultiAgentWorkState>;
+	readonly round: number;
+}
+
 export interface IAgentSession {
 	readonly id: string;
 	readonly name: string;
@@ -149,6 +178,19 @@ export interface IAgentSession {
 	readonly updatedAt: number;
 	readonly messageCount: number;
 	readonly summary?: string;
+	/**
+	 * Error that ended the run which produced this session (undefined = the run
+	 * completed). Multi-agent slots save one session per prompt, so this is how a
+	 * failed slot's session reports WHY it failed — without it the session file
+	 * looks identical to a successful one that simply stopped early.
+	 */
+	readonly error?: string;
+	/**
+	 * Multi-agent run state (works + per-work status + slot workspaces). Present
+	 * only on sessions created by a multi-agent run; `--session <id>` uses it to
+	 * continue from the breakpoint instead of starting over.
+	 */
+	readonly multiAgent?: IMultiAgentSessionState;
 }
 
 export interface IAgentConfig {

@@ -72,6 +72,16 @@ export class MultiAgentTui {
 	private _resizeHandler?: () => void;
 	private _rl?: readline.Interface;
 	private readonly _keypressHandler = () => this._syncInput();
+	/**
+	 * Raw-mode state of the input stream BEFORE the TUI took it over.
+	 *
+	 * `readline.close()` restores the ORIGINAL termios (canonical + echo), which
+	 * is right for a standalone run but wrong when the TUI was started on top of
+	 * an owner that already had raw mode on (the REPL's pinned footer): that
+	 * owner's readline is still alive and needs raw mode, so closing ours left
+	 * the terminal echoing input itself and the owner's line editing dead.
+	 */
+	private _prevRaw = false;
 
 	constructor(private readonly _opts: IMultiAgentTuiOptions) {
 		this._out = _opts.out || process.stdout;
@@ -110,6 +120,7 @@ export class MultiAgentTui {
 		// Input: readline owns line editing / history, its rendering goes to a
 		// sink and the pinned input row draws `rl.line` / `rl.cursor` itself.
 		if (this._input.isTTY) {
+			this._prevRaw = (this._input as any).isRaw === true;
 			this._rl = readline.createInterface({
 				input: this._input,
 				output: this._sink,
@@ -153,6 +164,15 @@ export class MultiAgentTui {
 			this._input.off('keypress', this._keypressHandler);
 			try { this._rl.close(); } catch { /* already closed */ }
 			this._rl = undefined;
+			// `rl.close()` restored the ORIGINAL termios (canonical + echo). If the
+			// owner had raw mode on before we started (REPL footer), put it back:
+			// otherwise the terminal echoes input itself and the owner's readline
+			// (still alive) stops receiving per-key events — the "typing in the
+			// terminal no longer wraps / echoes properly" symptom after Ctrl+C.
+			if (this._prevRaw && this._input.isTTY) {
+				try { this._input.setRawMode(true); } catch { /* best effort */ }
+			}
+			this._prevRaw = false;
 		}
 		// Restore cursor + main screen buffer.
 		this._out.write('\x1b[?25h\x1b[?1049l');

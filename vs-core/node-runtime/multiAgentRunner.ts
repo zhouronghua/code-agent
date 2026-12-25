@@ -11,10 +11,13 @@
  *  slots or between work items.
  *--------------------------------------------------------------------------------------------*/
 
+import * as fs from 'node:fs';
+import * as nodePath from 'node:path';
 import { URI } from 'vs/base/common/uri';
 import { AgentLoop } from 'vs/workbench/contrib/agent/common/agent';
 import { AgentModeManager } from 'vs/workbench/contrib/agent/common/agentModes';
 import { AgentCheckpointManager } from 'vs/workbench/contrib/agent/common/agentCheckpoint';
+import { AgentSessionManager } from 'vs/workbench/contrib/agent/common/agentSessions';
 import { ToolRegistry } from 'vs/workbench/contrib/agent/common/agentTools';
 import { ReadFileTool } from 'vs/workbench/contrib/agent/common/tools/readFile';
 import { WriteFileTool } from 'vs/workbench/contrib/agent/common/tools/writeFile';
@@ -105,6 +108,11 @@ export function buildReviewPrompt(work: IWorkItem, output: IWorkOutput, reviewer
 	lines.push('');
 	lines.push('## Worker summary');
 	lines.push(output.summary || '(no summary)');
+	if (output.error) {
+		lines.push('');
+		lines.push('## Worker error');
+		lines.push(output.error);
+	}
 	if (output.diff) {
 		lines.push('');
 		lines.push('## Worker diff');
@@ -155,7 +163,10 @@ export function buildFinalizePrompt(work: IWorkItem, output: IWorkOutput, env: A
 		lines.push('- Comment `ci go` on the MR to trigger CI, then monitor CI until it passes.');
 		lines.push('- Report the MR URL and the final CI status in your final answer.');
 	} else {
-		lines.push('- No external action is required; report the final result.');
+		lines.push('- No external action is required (no Gerrit/Gitee push).');
+		lines.push('- The harness exports your workspace diff as a patch file, so make sure the');
+		lines.push('  complete fix is in the workspace (no leftover debug edits).');
+		lines.push('- Report the changed files and how you verified them.');
 	}
 	return lines.join('\n');
 }
@@ -201,6 +212,51 @@ export async function captureWorkspaceDiff(env: AgentEnvironment): Promise<strin
 	return diff.length > MAX ? diff.slice(0, MAX) + `\n... (truncated, ${diff.length - MAX} more chars)` : diff;
 }
 
+/** Scratch dirs the isolation layer creates inside every slot workspace. */
+const WORKSPACE_SCRATCH_DIRS = ['.agent-home', '.tmp', '.cache'];
+
+/**
+ * Export the slot workspace's changes as a patch file.
+ *
+ * An approved work must leave a REAL patch behind. For `target: none` (the
+ * default for CLI prompts) the finalize prompt asks for no external action, so
+ * without this the change only existed inside the throwaway worktree: the TUI
+ * said APPROVED and the user had nothing to apply. The patch is written next to
+ * the slot workspaces (`<isolationRoot>/patches/<workId>.patch`) so it survives
+ * the worktree cleanup.
+ *
+ * The isolation scratch dirs (per-slot session store, tmp, caches) are excluded
+ * from the patch — they are harness state, not the agent's change.
+ */
+export async function exportWorkspacePatch(
+	env: AgentEnvironment,
+	workId: string,
+): Promise<{ patchFile?: string; diff?: string }> {
+	const exclude = WORKSPACE_SCRATCH_DIRS.map(d => `':(exclude)${d}'`).join(' ');
+	// Stage everything (new files included) so the patch is complete.
+	await env.exec(`git add -A -- . ${exclude} 2>/dev/null`, { timeoutMs: 20_000 });
+	// `--cached HEAD` covers a normal repo; `--cached` alone covers an unborn
+	// HEAD (fresh repo); the worktree diffs are the last resort.
+	const probes = [
+		`git diff --cached HEAD -- . ${exclude} 2>/dev/null`,
+		`git diff --cached -- . ${exclude} 2>/dev/null`,
+		`git diff HEAD -- . ${exclude} 2>/dev/null`,
+		`git diff -- . ${exclude} 2>/dev/null`,
+	];
+	let diff = '';
+	for (const cmd of probes) {
+		const res = await env.exec(cmd, { timeoutMs: 30_000 });
+		diff = (res.stdout || '').trim();
+		if (diff) break;
+	}
+	if (!diff) return {};
+	const dir = nodePath.join(nodePath.dirname(env.workspaceDir), 'patches');
+	fs.mkdirSync(dir, { recursive: true });
+	const patchFile = nodePath.join(dir, `${workId}.patch`);
+	fs.writeFileSync(patchFile, diff.endsWith('\n') ? diff : `${diff}\n`, 'utf-8');
+	return { patchFile, diff };
+}
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -240,8 +296,14 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 	/**
 	 * Run one prompt through a fresh AgentLoop bound to this slot's isolated
 	 * workspace + environment. Returns the final assistant text.
+	 *
+	 * The conversation is persisted to the slot's OWN session store
+	 * (`<AGENT_HOME>/sessions`, inside the isolated workspace) so a failed slot
+	 * can be inspected/resumed afterwards. `label` names the session
+	 * (`work-1`, `review work-1`, `finalize work-1`); the error that ended the
+	 * run is recorded on the session itself.
 	 */
-	private async _runPrompt(prompt: string, mode: AgentMode): Promise<{ text: string; error?: string }> {
+	private async _runPrompt(prompt: string, mode: AgentMode, label: string): Promise<{ text: string; error?: string }> {
 		if (this._cancelled) return { text: '', error: 'Cancelled' };
 		const env = this._slot.environment;
 		const fileService = new NodeFileService();
@@ -276,17 +338,53 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 			loop.setExtraSystemPrompt(this._options.extraSystemPrompt);
 		}
 
+		let error: string | undefined;
 		try {
 			this._activeLoop = loop;
 			await loop.run(prompt);
+			error = loop.lastTaskError;
 			const last = [...loop.context.messages]
 				.reverse()
 				.find(m => m.role === MessageRole.Assistant && m.content && m.content.trim());
-			return { text: last?.content || '', error: loop.lastTaskError };
+			return { text: last?.content || '', error };
+		} catch (e) {
+			error = (e as Error).message || String(e);
+			throw e;
 		} finally {
+			this._saveSession(loop, mode, label, error);
 			this._activeLoop = undefined;
 			loop.dispose();
 			modeManager.dispose();
+		}
+	}
+
+	/**
+	 * Persist this prompt's conversation to the slot's own session store.
+	 *
+	 * Multi-agent mode used to keep nothing: every prompt built a fresh AgentLoop
+	 * and disposed it, so a failed slot left no session to inspect and the error
+	 * lived only in the transient `IWorkOutput.error`. The session is written
+	 * under the slot's isolated AGENT_HOME, so slots never overwrite each other's
+	 * history, and `error` is stored on the session itself.
+	 */
+	private _saveSession(loop: AgentLoop, mode: AgentMode, label: string, error?: string): void {
+		try {
+			const env = this._slot.environment;
+			const state = loop.exportSessionState();
+			if (state.messages.length === 0) return;
+			const manager = new AgentSessionManager(env.workspaceDir, nodePath.join(env.env.AGENT_HOME, 'sessions'));
+			manager.saveSession(
+				manager.generateId(),
+				`multi-agent ${this._slot.name} ${label}`,
+				mode,
+				state.messages,
+				state.systemPrompt,
+				state.extraSystemPrompt,
+				loop.planner.currentPlan,
+				error,
+			);
+		} catch (e) {
+			this._log(`failed to save session: ${(e as Error).message}`);
 		}
 	}
 
@@ -294,7 +392,7 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 		const env = this._slot.environment;
 		this._log(feedback ? `revising ${work.id}` : `starting ${work.id}`);
 		const prompt = buildWorkPrompt(work, env, feedback, previousOutput);
-		const { text, error } = await this._runPrompt(prompt, AgentMode.Agent);
+		const { text, error } = await this._runPrompt(prompt, AgentMode.Agent, feedback ? `revise ${work.id}` : work.id);
 		const diff = await captureWorkspaceDiff(env);
 		this._log(`finished ${work.id}${error ? ` (error: ${error})` : ''}`);
 		return {
@@ -308,7 +406,7 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 	async review(work: IWorkItem, output: IWorkOutput): Promise<IReviewDecision> {
 		this._log(`reviewing ${work.id}`);
 		const prompt = buildReviewPrompt(work, output, this._slot.name, 'the worker');
-		const { text } = await this._runPrompt(prompt, AgentMode.Ask);
+		const { text } = await this._runPrompt(prompt, AgentMode.Ask, `review ${work.id}`);
 		const decision = parseReviewVerdict(text);
 		this._log(`reviewed ${work.id}: ${decision.vote > 0 ? '+1' : '-1'}`);
 		return decision;
@@ -316,21 +414,35 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 
 	async finalize(work: IWorkItem, output: IWorkOutput): Promise<IFinalizeResult> {
 		const env = this._slot.environment;
-		this._log(`finalizing ${work.id} (${work.target || 'none'})`);
+		const target = work.target || 'none';
+		this._log(`finalizing ${work.id} (${target})`);
 		const prompt = buildFinalizePrompt(work, output, env);
-		const { text, error } = await this._runPrompt(prompt, AgentMode.Agent);
+		const { text, error } = await this._runPrompt(prompt, AgentMode.Agent, `finalize ${work.id}`);
 		const patchUrl = extractUrl(text, /https?:\/\/[^\s)]+\/c\/[^\s)]+/);
 		const mrUrl = extractUrl(text, /https?:\/\/[^\s)]+\/merge_requests\/\d+/);
 		const ciStatus = parseCiStatus(text);
-		const success = !error && ciStatus !== 'failed';
-		this._log(`finalized ${work.id}: ${success ? 'ok' : 'failed'}`);
+		// Always export the workspace diff: an approved work must leave a real
+		// patch the user can apply, not just a summary.
+		const { patchFile } = await exportWorkspacePatch(env, work.id);
+		let finalizeError = error;
+		if (!finalizeError && ciStatus === 'failed') finalizeError = 'CI failed';
+		if (!finalizeError && target === 'none' && !patchFile) {
+			// "APPROVED" with nothing to apply is the bug this guards against.
+			finalizeError = 'no changes in the isolated workspace — nothing to patch';
+		}
+		if (!finalizeError && target !== 'none' && !patchUrl && !mrUrl && !patchFile) {
+			finalizeError = `no ${target} change/MR URL and no workspace diff — nothing was delivered`;
+		}
+		const success = !finalizeError;
+		this._log(`finalized ${work.id}: ${success ? 'ok' : 'failed'}${patchFile ? ` patch=${patchFile}` : ''}`);
 		return {
 			success,
 			summary: text,
 			patchUrl,
 			mrUrl,
 			ciStatus,
-			error: error || (ciStatus === 'failed' ? 'CI failed' : undefined),
+			patchFile,
+			error: finalizeError,
 		};
 	}
 

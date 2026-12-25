@@ -65,6 +65,27 @@ cancelled, the alternate screen is restored, and the process exits (0 for the
 exit words, 130 for Ctrl+C). When the workflow was started from the REPL, the
 same keys cancel the run and hand the screen back to the REPL prompt.
 
+**Terminal state is restored on the way out.** The TUI saves the input stream's
+raw-mode state before it starts and puts it back after its own readline closes:
+a standalone run returns to canonical mode (so the shell echoes and wraps
+normally), while a run started from the REPL leaves raw mode ON for the pinned
+footer. While the TUI owns the screen the REPL's readline ignores `line` /
+`SIGINT`, so Ctrl+C cancels the run instead of killing the REPL.
+
+**Session id**: every run owns a session in the normal session store. Its id is
+printed at start and again on exit (including Ctrl+C / `exit`):
+
+```
+[SESSION] multi-agent session session_1798184940725_fz4kyr — continue with `code-agent --session session_1798184940725_fz4kyr`
+```
+
+`code-agent --session <id>` (or `--resume` for the latest session in this
+directory) reloads the run: works that are already `approved` are skipped (their
+patch files stay on disk), the rest are re-queued and run again. New tasks
+passed alongside `--session` are appended as extra work items. The run state
+(works, per-work status, patch files, slot workspaces, isolation root) is stored
+on the session as `multiAgent`.
+
 `works.json`:
 
 ```json
@@ -94,7 +115,15 @@ the worker exactly what to do for each target:
 - **gerrit**: commit and `git push origin HEAD:refs/for/<branch>`, report the change URL.
 - **gitee**: create a branch, push it, create a Merge Request, comment `ci go`,
   monitor CI until it passes, report the MR URL and CI status.
-- **none**: no external action.
+- **none**: no external action — the harness exports the workspace diff as a patch.
+
+**Every approved work leaves a real patch.** Finalize always exports the slot
+workspace's diff to `<isolationRoot>/patches/<workId>.patch` (the isolation
+scratch dirs `.agent-home` / `.tmp` / `.cache` are excluded) and reports the
+path in the TUI, the result summary and `--batch-result`. A work whose
+workspace has no change is **not** reported as approved: finalize fails with
+`no changes in the isolated workspace — nothing to patch`, so "APPROVED" always
+means there is something to apply.
 
 ## Isolation
 
@@ -186,6 +215,7 @@ CLI flags override the config file.
 ```json
 {
   "mode": "multi-agent",
+  "sessionId": "session_1798184940725_fz4kyr",
   "isolation": { "mode": "worktree", "rootDir": "…/.multi-agent" },
   "slots": [{ "index": 0, "name": "agent-1", "workspaceDir": "…" }],
   "results": [
@@ -198,13 +228,34 @@ CLI flags override the config file.
         { "reviewerSlot": 1, "vote": 1, "reason": "ok", "round": 1 },
         { "reviewerSlot": 2, "vote": 1, "reason": "ok", "round": 1 }
       ],
-      "finalize": { "success": true, "patchUrl": "…" }
+      "finalize": { "success": true, "patchFile": "…/patches/w1.patch" }
     }
   ]
 }
 ```
 
 Exit code is `0` when every work is `approved`, `1` otherwise.
+
+## Sessions & errors
+
+Every prompt a slot runs (work, review, finalize) is persisted to that slot's
+**own** session store — `<workspace>/.agent-home/sessions` — so slots never
+overwrite each other's history and a failed slot can be inspected/resumed
+afterwards. The session name is `multi-agent <slot> <label>` (e.g.
+`multi-agent agent-1 work-1`, `multi-agent agent-2 review work-1`).
+
+The **run itself** also has a session in the normal store (`~/.agents/sessions`):
+its id is printed at start and on exit (including Ctrl+C), and `--session <id>`
+resumes the run from the breakpoint (see "Session id" above).
+
+When a run ends with an error, the error is recorded on the session itself
+(`error` field) and surfaced in three more places:
+
+- the `work-done` event / TUI line (`✗ failed w1: <error>`),
+- the review prompt (`## Worker error`), so the other two agents see WHY the
+  worker failed instead of reviewing an empty summary,
+- the work result (`IWorkResult.error`), printed by `printMultiAgentResult`
+  and written to `--batch-result`.
 
 ## Implementation
 

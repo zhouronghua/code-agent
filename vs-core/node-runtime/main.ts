@@ -27,7 +27,7 @@ import * as nodeCrypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { URI } from '../base/common/uri';
 import { resolvePromptWithStdin } from './cliPrompt';
-import { AgentMode, MessageRole } from '../../src/vs/workbench/services/agent/common/agentModels';
+import { AgentMode, IAgentMessage, IMultiAgentSessionState, IMultiAgentWorkState, MessageRole } from '../../src/vs/workbench/services/agent/common/agentModels';
 import { LLMProviderFactory } from '../../src/vs/workbench/services/agent/browser/llmProvider';
 import '../../src/vs/workbench/services/agent/browser/llmOpenai';
 // Register both providers the config schema accepts (`provider: openai |
@@ -1563,9 +1563,11 @@ function createMultiAgentRenderer(tui: MultiAgentTui): (event: IMultiAgentEvent)
 				if (plain) log(C.cyan, event.agent.toUpperCase(), `working on ${event.workId}`);
 				break;
 			case 'work-done':
-				tui.log(event.slot, `${event.success ? '✓' : '✗'} ${event.success ? 'finished' : 'failed'} ${event.workId}`);
+				tui.log(event.slot, `${event.success ? '✓' : '✗'} ${event.success ? 'finished' : 'failed'} ${event.workId}`
+					+ (event.error ? `: ${event.error}` : ''));
 				if (plain) log(event.success ? C.green : C.red, event.agent.toUpperCase(),
-					`${event.success ? 'finished' : 'failed'} ${event.workId}`);
+					`${event.success ? 'finished' : 'failed'} ${event.workId}`
+					+ (event.error ? `: ${event.error}` : ''));
 				break;
 			case 'review-start':
 				for (const slot of event.reviewers) {
@@ -1598,9 +1600,11 @@ function createMultiAgentRenderer(tui: MultiAgentTui): (event: IMultiAgentEvent)
 				break;
 			case 'finalize': {
 				const line = `finalize ${event.workId} → ${event.result.success ? 'ok' : 'failed'}`
+					+ (event.result.patchFile ? ` patch=${event.result.patchFile}` : '')
 					+ (event.result.patchUrl ? ` patch=${event.result.patchUrl}` : '')
 					+ (event.result.mrUrl ? ` mr=${event.result.mrUrl}` : '')
-					+ (event.result.ciStatus ? ` ci=${event.result.ciStatus}` : '');
+					+ (event.result.ciStatus ? ` ci=${event.result.ciStatus}` : '')
+					+ (event.result.error ? ` error=${event.result.error}` : '');
 				tui.setStatus(event.slot, event.result.success ? `DONE ${event.workId}` : `FAILED ${event.workId}`);
 				tui.log(event.slot, line);
 				if (plain) log(event.result.success ? C.green : C.red, 'FINALIZE', line);
@@ -1627,6 +1631,7 @@ function printMultiAgentResult(result: IMultiAgentResult): void {
 		const color = r.status === 'approved' ? C.green : r.status === 'rejected' ? C.yellow : C.red;
 		console.log(`  ${color}${r.status.toUpperCase()}${C.reset} ${r.work.id} `
 			+ `(worker=${r.workerName}, rounds=${r.rounds})`);
+		if (r.finalize?.patchFile) console.log(`    ${C.dim}patch: ${r.finalize.patchFile}${C.reset}`);
 		if (r.finalize?.patchUrl) console.log(`    ${C.dim}patch: ${r.finalize.patchUrl}${C.reset}`);
 		if (r.finalize?.mrUrl) console.log(`    ${C.dim}mr: ${r.finalize.mrUrl}${C.reset}`);
 		if (r.finalize?.ciStatus) console.log(`    ${C.dim}ci: ${r.finalize.ciStatus}${C.reset}`);
@@ -1640,17 +1645,89 @@ async function runMultiAgentMode(
 	skillsLoader: SkillsLoader,
 	runOptions: { fromRepl?: boolean } = {},
 ) {
-	const works = loadWorkItems(opts);
+	const ma = resolved.multiAgent;
+	const isolation = buildIsolationSpec(opts, ma, process.cwd());
+
+	// ---- Run session: the id is printed so a stopped run can be resumed ----
+	//
+	// Multi-agent runs used to keep nothing: Ctrl+C left no id, no state and no
+	// way back in. Every run now owns a session in the normal session store; the
+	// id is printed at start AND on exit (including Ctrl+C / `exit`), and
+	// `--session <id>` reloads the works and re-queues the ones that are not
+	// approved yet — the breakpoint.
+	const sessionManager = new AgentSessionManager(process.cwd());
+	const resumedSession = opts.sessionId
+		? sessionManager.loadSession(opts.sessionId)
+		: opts.resumeLatest
+			? sessionManager.getLatestSessionForCwd(process.cwd())
+			: undefined;
+	if (opts.sessionId && !resumedSession) {
+		console.error(`${C.yellow}[SESSION]${C.reset} Session "${opts.sessionId}" not found in ${storageSettings().sessionsDir}`);
+		if (!runOptions.fromRepl) process.exitCode = 1;
+		return;
+	}
+	const sessionId = resumedSession?.id || sessionManager.generateId();
+	const resumedState = resumedSession?.multiAgent;
+	if (resumedSession && !resumedState && opts.sessionId) {
+		console.log(`${C.yellow}[SESSION]${C.reset} "${opts.sessionId}" is not a multi-agent session — starting a new one (${sessionId})`);
+	}
+
+	let works: IWorkItem[];
+	if (resumedState) {
+		// Resume from the breakpoint: approved works are done (their patch files
+		// are already on disk), everything else is re-queued.
+		const pending = resumedState.works.filter(w => w.status !== 'approved');
+		console.log(`${C.magenta}[SESSION]${C.reset} Resumed multi-agent session ${sessionId} `
+			+ `(${resumedState.works.length - pending.length}/${resumedState.works.length} work(s) already approved)`);
+		for (const w of resumedState.works) {
+			console.log(`  ${C.dim}${w.id}: ${w.status}`
+				+ (w.patchFile ? ` patch=${w.patchFile}` : '')
+				+ (w.error ? ` error=${w.error}` : '') + `${C.reset}`);
+		}
+		works = pending.map(w => ({
+			id: w.id,
+			title: w.title,
+			description: w.description,
+			target: (w.target === 'gerrit' || w.target === 'gitee') ? w.target : 'none',
+			repo: w.repo,
+			branch: w.branch,
+		}));
+		// New tasks passed alongside `--session` are appended with fresh ids.
+		const taken = new Set(resumedState.works.map(w => w.id));
+		let next = resumedState.works.length;
+		for (const w of loadWorkItems(opts)) {
+			let id = w.id;
+			while (taken.has(id)) id = `work-${++next}`;
+			taken.add(id);
+			works.push({ ...w, id });
+		}
+		if (works.length === 0) {
+			console.log(`${C.green}[SESSION]${C.reset} nothing left to do — every work in ${sessionId} is approved`);
+			return;
+		}
+	} else {
+		works = loadWorkItems(opts);
+	}
 	if (works.length === 0) {
 		console.error(`${C.red}[MULTI]${C.reset} no work items: pass tasks or --works-file <json>`);
 		if (!runOptions.fromRepl) process.exitCode = 2;
 		return;
 	}
 
-	const ma = resolved.multiAgent;
-	const isolation = buildIsolationSpec(opts, ma, process.cwd());
 	const { config, llmProvider } = await createServices(resolved, opts.memory, opts);
 	const startedAt = Date.now();
+
+	// Per-work state, kept in sync from the orchestrator events so the session
+	// saved on exit (including Ctrl+C) knows exactly where the run stopped.
+	const workStates = new Map<string, IMultiAgentWorkState>();
+	for (const w of works) {
+		workStates.set(w.id, {
+			id: w.id, title: w.title, description: w.description,
+			target: w.target, repo: w.repo, branch: w.branch, status: 'pending',
+		});
+	}
+	let currentRound = 0;
+	let slotInfos: Array<{ index: number; name: string; workspaceDir: string }> = [];
 
 	// Split-screen UI: one pane per agent + a bottom status bar (working path,
 	// isolation root, per-agent status, progress) + a pinned input row. Falls
@@ -1696,6 +1773,10 @@ async function runMultiAgentMode(
 				description: text,
 				target: 'none',
 			};
+			workStates.set(work.id, {
+				id: work.id, title: work.title, description: work.description,
+				target: work.target, status: 'pending',
+			});
 			orchestrator?.queueWork(work);
 			tui.setFooter(`queued ${work.id}: ${work.title}`);
 			for (let i = 0; i < tui.state.agents.length; i++) {
@@ -1707,6 +1788,55 @@ async function runMultiAgentMode(
 		onInterrupt: () => requestExit(130, 'Ctrl+C — cancelling the multi-agent run'),
 	});
 
+	/** Persist the run (works + statuses + slots) so `--session <id>` resumes it. */
+	const saveRunSession = (error?: string): void => {
+		try {
+			const state: IMultiAgentSessionState = {
+				isolation: { mode: isolation.mode, rootDir: isolation.rootDir },
+				slots: slotInfos,
+				works: works.map(w => workStates.get(w.id) || { ...w, status: 'pending' as const }),
+				round: currentRound,
+			};
+			const messages: IAgentMessage[] = [
+				{
+					id: `ma-${sessionId}-user`,
+					role: MessageRole.User,
+					content: works.map(w => `- ${w.id}: ${w.title}`).join('\n'),
+					timestamp: startedAt,
+				},
+				{
+					id: `ma-${sessionId}-assistant`,
+					role: MessageRole.Assistant,
+					content: state.works.map(w => `${w.id}: ${w.status}`
+						+ (w.patchFile ? ` patch=${w.patchFile}` : '')
+						+ (w.error ? ` error=${w.error}` : '')).join('\n'),
+					timestamp: Date.now(),
+				},
+			];
+			sessionManager.saveSession(
+				sessionId,
+				`multi-agent ${works.length} work(s)`,
+				AgentMode.Agent,
+				messages,
+				undefined,
+				undefined,
+				undefined,
+				error,
+				state,
+			);
+		} catch (e) {
+			console.error(`${C.yellow}[SESSION]${C.reset} failed to save session: ${(e as Error).message}`);
+		}
+	};
+	const printSessionHint = (): void => {
+		console.log(`${C.magenta}[SESSION]${C.reset} multi-agent session ${C.bold}${sessionId}${C.reset}`
+			+ ` — continue with \`code-agent --session ${sessionId}\``);
+	};
+
+	// Printed BEFORE the TUI takes over the screen: the alternate screen is
+	// cleared, but the main screen (and this line) comes back on exit.
+	printSessionHint();
+
 	if (!tui.enabled) {
 		console.log(`\n${C.bold}${C.magenta}=== Multi-Agent Workflow ===${C.reset}`);
 		console.log(`${C.dim}${works.length} work item(s) | ${ma.agents} isolated slots | `
@@ -1716,6 +1846,51 @@ async function runMultiAgentMode(
 	}
 
 	const extraSystemPrompt = buildSkillsContext(skillsLoader, opts.useSkill, undefined) || undefined;
+	const renderEvent = createMultiAgentRenderer(tui);
+	const onEvent = (event: IMultiAgentEvent) => {
+		switch (event.type) {
+			case 'slots-ready':
+				slotInfos = event.slots;
+				break;
+			case 'round-start':
+				currentRound = event.round;
+				break;
+			case 'work-done': {
+				const cur = workStates.get(event.workId);
+				if (cur && !event.success) {
+					workStates.set(event.workId, { ...cur, status: 'failed', error: event.error });
+				}
+				break;
+			}
+			case 'finalize': {
+				const cur = workStates.get(event.workId);
+				if (cur) {
+					workStates.set(event.workId, {
+						...cur,
+						status: event.result.success ? 'approved' : 'failed',
+						patchFile: event.result.patchFile ?? cur.patchFile,
+						error: event.result.error,
+					});
+				}
+				break;
+			}
+			case 'round-end':
+				for (const r of event.results) {
+					const cur = workStates.get(r.work.id);
+					if (!cur) continue;
+					workStates.set(r.work.id, {
+						...cur,
+						status: r.status,
+						workerName: r.workerName,
+						rounds: r.rounds,
+						patchFile: r.finalize?.patchFile ?? cur.patchFile,
+						error: r.error,
+					});
+				}
+				break;
+		}
+		renderEvent(event);
+	};
 	orchestrator = new MultiAgentOrchestrator({
 		agentCount: ma.agents,
 		maxReviewRounds: opts.maxReviewRounds || ma.maxReviewRounds,
@@ -1730,12 +1905,13 @@ async function runMultiAgentMode(
 			runners.push(runner);
 			return runner;
 		},
-		onEvent: createMultiAgentRenderer(tui),
+		onEvent,
 		onCancel: () => { for (const r of runners) r.cancel(); },
 	});
 
 	tui.start();
 	tui.setFooter('enter = queue a work item · exit / Ctrl+C = quit');
+	for (let i = 0; i < tui.state.agents.length; i++) tui.log(i, `session: ${sessionId}`);
 	const runPromise = orchestrator.run(works).finally(() => tui.stop());
 	const outcome = await Promise.race([
 		runPromise.then(result => ({ kind: 'done' as const, result })),
@@ -1743,7 +1919,12 @@ async function runMultiAgentMode(
 	]);
 	tui.stop();
 	if (outcome.kind === 'exit') {
+		// Save BEFORE printing: the session id is the resume handle, and the run
+		// state (which works are approved, which are still pending) is what makes
+		// `--session <id>` continue from the breakpoint.
+		saveRunSession(outcome.sig.message);
 		console.log(`\n${C.dim}${outcome.sig.message}${C.reset}`);
+		printSessionHint();
 		await flushTracing();
 		if (runOptions.fromRepl) {
 			// Back to the REPL: the cancelled run unwinds on its own (its loops
@@ -1759,11 +1940,14 @@ async function runMultiAgentMode(
 		return;
 	}
 	const result = outcome.result;
+	saveRunSession();
 	printMultiAgentResult(result);
+	printSessionHint();
 
 	if (opts.batchResult) {
 		writeJsonFile(opts.batchResult, {
 			mode: 'multi-agent',
+			sessionId,
 			startedAt: new Date(startedAt).toISOString(),
 			finishedAt: new Date().toISOString(),
 			durationMs: Date.now() - startedAt,
@@ -1784,7 +1968,12 @@ async function runMultiAgentMode(
 	}
 
 	const failed = result.results.filter(r => r.status !== 'approved');
-	if (!runOptions.fromRepl) process.exitCode = failed.length > 0 ? 1 : 0;
+	if (!runOptions.fromRepl) {
+		// Same reason as the exit path: an in-flight keep-alive socket (the LLM
+		// provider) holds the event loop open, so `process.exitCode` alone would
+		// never be reached and the CLI would hang after printing the results.
+		holdExit(failed.length > 0 ? 1 : 0);
+	}
 }
 
 /**
@@ -1990,6 +2179,7 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 					state.systemPrompt,
 					state.extraSystemPrompt,
 					agentLoop.planner.currentPlan,
+					thrown || agentLoop.lastTaskError || undefined,
 				);
 				sessionId = saved.id;
 			}
@@ -2320,6 +2510,18 @@ async function main() {
 		await runMultiAgentMode(opts, resolved, skillsLoader);
 		return;
 	}
+	// `--session <id>` / `--resume` on a multi-agent session (no new task) must
+	// continue the workflow from its breakpoint, not fall into the single-agent
+	// loop with an empty prompt.
+	if (multiAgentOn && !opts.batch && !opts.parallel && (opts.sessionId || opts.resumeLatest)) {
+		const probe = opts.sessionId
+			? sessionManager.loadSession(opts.sessionId)
+			: sessionManager.getLatestSessionForCwd(process.cwd());
+		if (probe?.multiAgent) {
+			await runMultiAgentMode(opts, resolved, skillsLoader);
+			return;
+		}
+	}
 
 	if (opts.parallel && opts.tasks.length > 1) {
 		await runParallelMode(opts.tasks, resolved, opts.memory, opts);
@@ -2452,7 +2654,7 @@ async function main() {
 	}
 
 	// Helper to auto-save the current session
-	const autoSaveSession = (name?: string) => {
+	const autoSaveSession = (name?: string, error?: string) => {
 		if (!autoSaveEnabled) return;
 		const state = agentLoop.exportSessionState();
 		if (state.messages.length === 0) return;
@@ -2468,6 +2670,7 @@ async function main() {
 			state.systemPrompt,
 			state.extraSystemPrompt,
 			agentLoop.planner.currentPlan,
+			error,
 		);
 		currentSessionId = saved.id;
 		currentSessionName = saved.name;
@@ -2504,6 +2707,16 @@ async function main() {
 		|| (opts.multiAgent !== false && resolved.multiAgent.enabled);
 
 	let agentIsRunning = false;
+	/**
+	 * True while the multi-agent split-screen TUI owns the terminal.
+	 *
+	 * The TUI creates its own readline on the same stdin, so the REPL's readline
+	 * sees the SAME keystrokes: without this guard, Ctrl+C in the TUI also fired
+	 * the REPL's SIGINT handler (`Goodbye!` + `rl.close()` + `footer.dispose()`),
+	 * killing the REPL and leaving the terminal in canonical mode with a dead
+	 * input row. While the TUI is up, the REPL's line/SIGINT handlers stay inert.
+	 */
+	let multiAgentTuiActive = false;
 	const bufferedLines: string[] = [];
 	let processingLock = false;
 
@@ -2625,7 +2838,7 @@ async function main() {
 			applyModelRouting(task);
 
 			await agentLoop.run(task);
-			autoSaveSession(task.substring(0, 80));
+			autoSaveSession(task.substring(0, 80), agentLoop.lastTaskError);
 			// Auto-save task log
 			const status = agentLoop.lastTaskError ? 'failed' : 'completed';
 			const taskLog = agentLoop.exportTaskLog(status, agentLoop.lastTaskError);
@@ -2768,6 +2981,9 @@ async function main() {
 					console.log(`    ${C.bold}Updated:${C.reset} ${date}`);
 					if (s.summary) {
 						console.log(`    ${C.dim}${s.summary.substring(0, 120)}${C.reset}`);
+					}
+					if (s.error) {
+						console.log(`    ${C.red}error: ${s.error.substring(0, 160)}${C.reset}`);
 					}
 					console.log('');
 				}
@@ -3158,12 +3374,14 @@ async function main() {
 		const startedAt = Date.now();
 		setFooterStatus(formatFooterStatus({ mode: 'Multi', running: true }));
 		footer.stop();
+		multiAgentTuiActive = true;
 		try {
 			const maOpts: CLIOptions = { ...opts, tasks: [task], worksFile: undefined, multiAgent: true };
 			await runMultiAgentMode(maOpts, resolved, skillsLoader, { fromRepl: true });
 		} catch (err: any) {
 			log(C.red, 'ERROR', err.message);
 		} finally {
+			multiAgentTuiActive = false;
 			footer.start();
 			footer.refresh();
 			setFooterStatus(formatFooterStatus({
@@ -3329,6 +3547,10 @@ async function main() {
 	 * is released by the debounce timer, a `/btw` block by its `.` terminator.
 	 */
 	rl.on('line', (raw: string) => {
+		// The multi-agent TUI owns stdin while it is up: its own readline already
+		// handled this line (queued it as a work item). Dispatching it here too
+		// would run it as a REPL command/task on top of the workflow.
+		if (multiAgentTuiActive) return;
 		const wasComposing = multiLine.isComposing;
 		const ready = multiLine.push(raw);
 
@@ -3361,6 +3583,11 @@ async function main() {
 	// Exception: while a multi-line block is being collected, Ctrl+C aborts just
 	// that block (exiting would throw away a half-typed hint for no reason).
 	rl.on('SIGINT', () => {
+		// While the multi-agent TUI is up, Ctrl+C belongs to the TUI: it cancels
+		// the run and hands the screen back to the REPL. Letting the REPL's
+		// handler run too printed "Goodbye!", closed the readline and disposed the
+		// footer — the REPL died and the terminal was left in canonical mode.
+		if (multiAgentTuiActive) return;
 		if (multiLine.isComposing || multiLine.isAwaitingContinuation) {
 			const discarded = multiLine.abortCompose();
 			cancelPasteRelease();

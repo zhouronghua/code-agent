@@ -40,6 +40,7 @@ import {
 	buildFinalizePrompt,
 	extractUrl,
 	parseCiStatus,
+	exportWorkspacePatch,
 } from '../vs-core/node-runtime/multiAgentRunner';
 import {
 	stripAnsi,
@@ -54,6 +55,7 @@ import {
 } from 'vs/workbench/contrib/agent/common/agentMultiAgentTui';
 import { MultiAgentTui } from '../vs-core/node-runtime/multiAgentTui';
 import { defaultMultiAgentRoot } from 'vs/workbench/contrib/agent/common/agentConfig';
+import { AgentSessionManager } from 'vs/workbench/contrib/agent/common/agentSessions';
 
 let passed = 0;
 let failed = 0;
@@ -798,6 +800,178 @@ console.log('\n[8c] container mode requires an image; default root is outside th
 
 	fs.rmSync(root, { recursive: true, force: true });
 	fs.rmSync(repo, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 9. Session error reporting
+// ---------------------------------------------------------------------------
+console.log('\n[9a] buildReviewPrompt surfaces the worker error to reviewers');
+{
+	const prompt = buildReviewPrompt(
+		work('w1'),
+		{ summary: '', success: false, error: 'LLM 500: upstream timeout' },
+		'agent-2',
+		'agent-1',
+	);
+	ok(prompt.includes('## Worker error'), 'review prompt has a Worker error section');
+	ok(prompt.includes('LLM 500: upstream timeout'), 'review prompt carries the worker error text');
+}
+
+console.log('\n[9b] rejected work surfaces the worker error on the result');
+{
+	const root = tmpRoot('werr');
+	const { orchestrator } = makeOrchestrator(root, {
+		work: () => ({ summary: '', success: false, error: 'LLM 500: upstream timeout' }),
+		verdict: () => ({ vote: -1, reason: 'worker failed' }),
+	}, { maxReviewRounds: 1 });
+	const result = await orchestrator.run([work('w1')]);
+	const r = result.results[0];
+	eq(r.status, 'rejected', 'work rejected');
+	eq(r.error, 'LLM 500: upstream timeout', 'worker error propagated to the result');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[9c] AgentSessionManager.saveSession records the error on the session');
+{
+	const root = tmpRoot('sesserr');
+	const sessionsDir = nodePath.join(root, 'sessions');
+	const manager = new AgentSessionManager(root, sessionsDir);
+	const saved = manager.saveSession(
+		manager.generateId(),
+		'multi-agent agent-1 work-1',
+		'agent' as any,
+		[{ role: 'user', content: 'do the work' } as any],
+		undefined,
+		undefined,
+		undefined,
+		'LLM 500: upstream timeout',
+	);
+	eq(saved.error, 'LLM 500: upstream timeout', 'error stored on the returned session');
+	const loaded = manager.loadSession(saved.id);
+	eq(loaded?.error, 'LLM 500: upstream timeout', 'error persisted to disk');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 10. Finalize patch export + terminal restore + multi-agent session state
+// ---------------------------------------------------------------------------
+console.log('\n[10a] buildFinalizePrompt (target none) tells the worker a patch is exported');
+{
+	const prompt = buildFinalizePrompt(work('w1'), { summary: 'done', success: true }, {
+		slotIndex: 0, name: 'agent-1', workspaceDir: '/tmp/ws', env: {},
+	} as any);
+	ok(prompt.includes('patch file'), 'finalize prompt mentions the exported patch file');
+	ok(!prompt.includes('No external action is required; report the final result'),
+		'the old "do nothing" wording is gone');
+}
+
+console.log('\n[10b] exportWorkspacePatch writes the workspace diff to <root>/patches/<work>.patch');
+{
+	const repo = tmpRoot('patchrepo');
+	const git = (...args: string[]) => spawnSync('git', args, { cwd: repo, encoding: 'utf-8' });
+	git('init', '-q');
+	git('config', 'user.email', 't@e.com');
+	git('config', 'user.name', 't');
+	fs.writeFileSync(nodePath.join(repo, 'foo.txt'), 'broken\n');
+	git('add', '-A');
+	git('commit', '-q', '-m', 'init');
+
+	const root = tmpRoot('patchiso');
+	const env = new AgentEnvironment(0, dirSpec(root, { baseDir: repo, mode: 'worktree' }));
+	await env.prepare();
+	// The isolation layer's scratch dirs must never end up in the patch.
+	fs.mkdirSync(nodePath.join(env.workspaceDir, '.agent-home', 'sessions'), { recursive: true });
+	fs.writeFileSync(nodePath.join(env.workspaceDir, '.agent-home', 'sessions', 's.json'), '{}');
+	fs.writeFileSync(nodePath.join(env.workspaceDir, 'foo.txt'), 'fixed\n');
+	fs.writeFileSync(nodePath.join(env.workspaceDir, 'new.txt'), 'brand new\n');
+
+	const { patchFile, diff } = await exportWorkspacePatch(env, 'work-1');
+	eq(patchFile, nodePath.join(root, 'patches', 'work-1.patch'), 'patch file path is <root>/patches/<work>.patch');
+	ok(!!diff && diff.includes('+fixed'), 'diff carries the edit');
+	ok(!!diff && diff.includes('new.txt'), 'diff carries new files');
+	ok(!!diff && !diff.includes('.agent-home'), 'diff excludes the isolation scratch dirs');
+	ok(!!patchFile && fs.existsSync(patchFile), 'patch file exists on disk');
+	ok(!!patchFile && fs.readFileSync(patchFile, 'utf-8').includes('+fixed'), 'patch file holds the diff');
+
+	// A clean workspace exports nothing (so finalize can refuse to say APPROVED).
+	await env.exec('git reset -q && rm -f new.txt && git checkout -- foo.txt');
+	const clean = await exportWorkspacePatch(env, 'work-2');
+	ok(!clean.patchFile, 'clean workspace → no patch file');
+	await env.dispose();
+	fs.rmSync(root, { recursive: true, force: true });
+	fs.rmSync(repo, { recursive: true, force: true });
+}
+
+console.log('\n[10c] MultiAgentTui restores the owner\'s raw mode (REPL footer stays usable)');
+{
+	class RawInput extends EventEmitter {
+		isTTY = true;
+		isRaw = true;
+		rawCalls: boolean[] = [];
+		setRawMode(mode: boolean): this { this.isRaw = mode; this.rawCalls.push(mode); return this; }
+		resume(): this { return this; }
+		pause(): this { return this; }
+		write(): boolean { return true; }
+	}
+	const stream = new FakeStream();
+	const input = new RawInput();
+	const tui = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 1,
+		out: stream as any,
+		input: input as any,
+	});
+	tui.start();
+	tui.stop();
+	// readline.close() restores canonical mode; the TUI must put raw mode back
+	// because the owner (REPL footer) had it on before the TUI started.
+	eq(input.isRaw, true, 'raw mode is restored to the pre-TUI state');
+	ok(input.rawCalls.includes(true), 'setRawMode(true) called after close');
+
+	// Standalone run (raw mode was off): the TUI must leave canonical mode.
+	const stream2 = new FakeStream();
+	const input2 = new RawInput();
+	input2.isRaw = false;
+	const tui2 = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 1,
+		out: stream2 as any,
+		input: input2 as any,
+	});
+	tui2.start();
+	tui2.stop();
+	eq(input2.isRaw, false, 'standalone run leaves the terminal in canonical mode');
+}
+
+console.log('\n[10d] AgentSessionManager persists the multi-agent run state');
+{
+	const root = tmpRoot('masess');
+	const manager = new AgentSessionManager(root, nodePath.join(root, 'sessions'));
+	const state = {
+		isolation: { mode: 'worktree', rootDir: '/tmp/iso' },
+		slots: [{ index: 0, name: 'agent-1', workspaceDir: '/tmp/iso/agent-1' }],
+		works: [{
+			id: 'work-1', title: 'fix foo', description: 'fix foo', target: 'none',
+			status: 'approved' as const, patchFile: '/tmp/iso/patches/work-1.patch',
+		}],
+		round: 1,
+	};
+	const saved = manager.saveSession(
+		manager.generateId(), 'multi-agent 1 work(s)', 'agent' as any,
+		[{ role: 'user', content: '- work-1: fix foo' } as any],
+		undefined, undefined, undefined, undefined, state,
+	);
+	const loaded = manager.loadSession(saved.id);
+	eq(loaded?.multiAgent?.works?.[0]?.status, 'approved', 'work status persisted');
+	eq(loaded?.multiAgent?.works?.[0]?.patchFile, '/tmp/iso/patches/work-1.patch', 'patch file persisted');
+	eq(loaded?.multiAgent?.isolation.rootDir, '/tmp/iso', 'isolation root persisted');
+	fs.rmSync(root, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------

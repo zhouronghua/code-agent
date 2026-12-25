@@ -474,6 +474,15 @@ REPL 命令：
 - REPL：直接输入提示词即可，同样走 3 槽位流程（1 个 work → 1 worker + 2 reviewer）。
 - 关闭：`--no-multi-agent`，或 `config.yaml` 里 `multi_agent.enabled: false`。
 - `--batch` / `--parallel` 保持单 agent 语义（除非显式加 `--multi-agent`）。
+- **通过（APPROVED）一定产出真实 patch**：finalize 会把槽位工作区的 diff 导出到
+  `<isolationRoot>/patches/<workId>.patch` 并在结果里打印路径；工作区没有任何改动时
+  不会报 APPROVED（报 `no changes in the isolated workspace — nothing to patch`）。
+- **session id**：每次多 agent 运行都有自己的 session，启动时和退出时（含 Ctrl+C / `exit`）
+  都会打印 `[SESSION] multi-agent session <id> — continue with \`code-agent --session <id>\``；
+  `code-agent --session <id>`（或 `--resume`）会跳过已 approved 的 work、把剩下的重新排队继续跑。
+- **退出时恢复终端**：独立运行时回到 canonical 模式（shell 换行/回显正常）；从 REPL 进入时
+  退出后保持 raw 模式给 footer，且 TUI 占用屏幕期间 REPL 的 readline 不再抢 Ctrl+C（不会
+  打印 `Goodbye!` 把 REPL 杀掉）。
 - 详见 `docs/multi-agent.md`。
 
 #### 底部固定行（状态 + 输入，永不被 agent 输出刷掉）

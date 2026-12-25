@@ -15,7 +15,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { AgentMode, IAgentMessage, IAgentPlan, IAgentSession, MessageRole } from 'vs/workbench/services/agent/common/agentModels';
+import { AgentMode, IAgentMessage, IAgentPlan, IAgentSession, IMultiAgentSessionState, MessageRole } from 'vs/workbench/services/agent/common/agentModels';
 import { sessionsDir as resolveSessionsDir } from './agentStorage';
 
 const INDEX_FILE = '_index.json';
@@ -130,6 +130,7 @@ interface SessionIndex {
 		updatedAt: number;
 		messageCount: number;
 		summary?: string;
+		error?: string;
 	};
 }
 
@@ -196,6 +197,8 @@ export class AgentSessionManager {
 		systemPrompt?: string,
 		extraSystemPrompt?: string,
 		plan?: IAgentPlan,
+		error?: string,
+		multiAgent?: IMultiAgentSessionState,
 	): IAgentSession {
 		this._loadIndex();
 
@@ -213,6 +216,8 @@ export class AgentSessionManager {
 			updatedAt: now,
 			messageCount: messages.length,
 			summary: this._extractSummary(messages),
+			...(error ? { error } : {}),
+			...(multiAgent ? { multiAgent } : {}),
 		};
 
 		// Save session data file
@@ -228,6 +233,7 @@ export class AgentSessionManager {
 			updatedAt: session.updatedAt,
 			messageCount: session.messageCount,
 			summary: session.summary,
+			...(error ? { error } : {}),
 		};
 		this._saveIndex();
 
@@ -489,6 +495,7 @@ export class AgentSessionManager {
 					updatedAt: meta.updatedAt || entry.updatedAt,
 					messageCount: meta.messageCount,
 					summary: meta.summary,
+					error: meta.error,
 				};
 			}
 			const session = this._readSessionFile(path.join(this._dir, `${id}.json`));
@@ -500,6 +507,7 @@ export class AgentSessionManager {
 				updatedAt: session?.updatedAt || entry.updatedAt,
 				messageCount: session?.messageCount ?? 0,
 				summary: session?.summary,
+				error: session?.error,
 			};
 		});
 		sessions.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -519,6 +527,7 @@ export class AgentSessionManager {
 			updatedAt: info.updatedAt,
 			messageCount: info.messageCount,
 			summary: info.summary,
+			error: info.error,
 		}));
 		entries.sort((a, b) => b.updatedAt - a.updatedAt);
 		return entries;
@@ -587,4 +596,5 @@ export interface SessionEntry {
 	updatedAt: number;
 	messageCount: number;
 	summary?: string;
+	error?: string;
 }

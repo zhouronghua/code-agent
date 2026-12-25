@@ -122,6 +122,23 @@ export class PinnedFooter {
 		if (this._rows < 4) return;
 
 		this._active = true;
+		// The footer's readline needs raw mode for per-key editing. A full-screen
+		// UI that ran on top of the footer (the multi-agent TUI) closes its own
+		// readline on exit, which restores the ORIGINAL termios (canonical +
+		// echo). Re-assert raw mode here so the footer keeps working after such a
+		// UI hands the screen back.
+		if (this._input.isTTY && !(this._input as any).isRaw) {
+			try { this._input.setRawMode(true); } catch { /* best effort */ }
+		}
+		// Drop text that was typed into the other UI: both readlines consume the
+		// same stdin, so it also landed in this buffer and would show up as stale
+		// input on the footer row.
+		if (this.rl.line) {
+			(this.rl as any).line = '';
+			(this.rl as any).cursor = 0;
+			this._inputText = '';
+			this._cursor = 0;
+		}
 		this._origWrite = this._out.write.bind(this._out);
 		// Route every stdout write (console.log included) through the footer.
 		(this._out as any).write = (chunk: any, encoding?: any, cb?: any) => {

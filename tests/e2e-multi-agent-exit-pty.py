@@ -21,6 +21,7 @@ import select
 import socket
 import sys
 import tempfile
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -99,6 +100,21 @@ def make_agent_home():
     return home
 
 
+def termios_flags(fd):
+    """Canonical/echo flags of the pty — what the shell inherits after exit."""
+    try:
+        t = termios.tcgetattr(fd)
+    except Exception:
+        return None
+    lflag = t[3]
+    return {
+        'OPOST': bool(t[1] & termios.OPOST),
+        'ECHO': bool(lflag & termios.ECHO),
+        'ICANON': bool(lflag & termios.ICANON),
+        'ISIG': bool(lflag & termios.ISIG),
+    }
+
+
 def run_session(action, action_delay=4.0, wait=12.0):
     """Start the CLI in multi-agent mode, send `action`, report how it ended."""
     home = make_agent_home()
@@ -173,7 +189,77 @@ def run_session(action, action_delay=4.0, wait=12.0):
     code = None
     if status is not None:
         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
-    return {'exited_at': exited_at, 'code': code, 'out': out, 'sent_at': action_delay}
+    return {
+        'exited_at': exited_at, 'code': code, 'out': out, 'sent_at': action_delay,
+        'termios': termios_flags(fd),
+    }
+
+
+def run_repl_session(action, action_delay=6.0, wait=16.0):
+    """Start the REPL, run one task through the multi-agent TUI, send `action`.
+
+    Returns the output plus the termios flags AFTER the TUI handed the screen
+    back to the REPL (the REPL footer needs raw mode to keep working).
+    """
+    home = make_agent_home()
+    env = {
+        'LLM_PROVIDER': 'openai',
+        'LLM_MODEL': 'mock-model',
+        'OPENAI_API_KEY': 'mock-key',
+        'LLM_API_BASE': f'http://127.0.0.1:{PORT}/v1',
+        'TERM': 'xterm-256color',
+        'NO_COLOR': '1',
+        'AGENT_HOME': home,
+        'HOME': home,
+        'PATH': os.environ['PATH'],
+    }
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe('node', ['node', os.environ.get('CLI_JS', 'build/agent-cli.js'),
+                                '--memory', 'off', '--tracing', 'off'], env)
+        except Exception:
+            os._exit(127)
+
+    chunks = []
+    start = time.time()
+    sent_task = False
+    sent_action = False
+    after_action = None
+    while time.time() - start < wait:
+        elapsed = time.time() - start
+        if not sent_task and elapsed >= 4.0:
+            try:
+                os.write(fd, b'do a thing\r')
+            except OSError:
+                pass
+            sent_task = True
+        if not sent_action and elapsed >= action_delay:
+            try:
+                os.write(fd, action)
+            except OSError:
+                pass
+            sent_action = True
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                d = os.read(fd, 65536)
+            except OSError:
+                break
+            if not d:
+                break
+            chunks.append(d)
+        if sent_action and after_action is None and elapsed >= action_delay + 2.0:
+            after_action = termios_flags(fd)
+    try:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+    return {
+        'out': b''.join(chunks).decode('utf-8', 'replace'),
+        'termios': after_action,
+    }
 
 
 FAILS = []
@@ -202,6 +288,12 @@ def main():
         check(r['code'] == 0, 'exit code is 0', f"code={r['code']}")
     check('\x1b[?1049l' in r['out'], 'alternate screen is left (terminal restored)')
     check('cancelling the multi-agent run' in r['out'], 'a cancellation line is printed')
+    check('[SESSION]' in r['out'] and '--session session_' in r['out'],
+          'the session id is printed so the run can be resumed')
+    t = r['termios']
+    check(bool(t) and t['ECHO'] and t['ICANON'] and t['OPOST'],
+          'terminal is back in canonical mode (newlines/echo work in the shell)',
+          f"termios={t}")
 
     print('\n' + '=' * 78)
     print('TEST 2: Ctrl+C leaves the multi-agent workflow immediately')
@@ -215,6 +307,12 @@ def main():
               f"took {r['exited_at'] - r['sent_at']:.1f}s")
         check(r['code'] == 130, 'exit code is 130 (SIGINT convention)', f"code={r['code']}")
     check('\x1b[?1049l' in r['out'], 'alternate screen is left (terminal restored)')
+    check('[SESSION]' in r['out'] and '--session session_' in r['out'],
+          'Ctrl+C prints the session id (resume handle)')
+    t = r['termios']
+    check(bool(t) and t['ECHO'] and t['ICANON'] and t['OPOST'],
+          'Ctrl+C leaves the terminal in canonical mode',
+          f"termios={t}")
 
     print('\n' + '=' * 78)
     print('TEST 3: Ctrl+C does not leave a dead input row (readline stays alive)')
@@ -227,6 +325,22 @@ def main():
     check(r['exited_at'] is not None and r['exited_at'] - r['sent_at'] < 5.0,
           'Ctrl+C is handled by the TUI (not swallowed by readline)',
           f"exited_at={r['exited_at']}")
+
+    print('\n' + '=' * 78)
+    print('TEST 4: Ctrl+C in the TUI started from the REPL keeps the REPL alive')
+    print('=' * 78)
+    # Regression: the REPL's readline also saw the Ctrl+C, printed "Goodbye!",
+    # closed itself and disposed the footer; the TUI's readline.close() then
+    # restored canonical mode, so the terminal echoed input itself and the
+    # footer row stopped working ("typing no longer wraps/echoes").
+    r = run_repl_session(b'\x03')
+    check('Goodbye!' not in r['out'], 'the REPL is not killed by the TUI Ctrl+C')
+    check('[SESSION]' in r['out'] and '--session session_' in r['out'],
+          'the session id is printed when the TUI returns to the REPL')
+    t = r['termios']
+    check(bool(t) and not t['ECHO'] and not t['ICANON'],
+          'raw mode is restored for the REPL footer (no tty echo)',
+          f"termios={t}")
 
     print('\n' + '=' * 78)
     if FAILS:

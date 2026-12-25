@@ -360,6 +360,16 @@ export interface IFinalizeResult {
 	readonly patchUrl?: string;
 	readonly mrUrl?: string;
 	readonly ciStatus?: string;
+	/**
+	 * Patch file exported from the slot's isolated workspace.
+	 *
+	 * An approved work must leave a REAL patch behind. For `target: none` (the
+	 * default for CLI prompts) the finalize step used to do nothing at all, so
+	 * the TUI said APPROVED while the change only existed inside the throwaway
+	 * worktree. The runner now always writes the workspace diff to
+	 * `<isolationRoot>/patches/<workId>.patch` and reports it here.
+	 */
+	readonly patchFile?: string;
 	readonly error?: string;
 }
 
@@ -463,7 +473,7 @@ export type IMultiAgentEvent =
 	| { type: 'slots-ready'; slots: Array<{ index: number; name: string; workspaceDir: string }> }
 	| { type: 'round-start'; round: number; workIds: string[] }
 	| { type: 'work-start'; round: number; workId: string; slot: number; agent: string }
-	| { type: 'work-done'; round: number; workId: string; slot: number; agent: string; success: boolean }
+	| { type: 'work-done'; round: number; workId: string; slot: number; agent: string; success: boolean; error?: string }
 	| { type: 'review-start'; round: number; workId: string; reviewers: number[] }
 	| { type: 'review'; round: number; workId: string; verdicts: IReviewVerdict[] }
 	| { type: 'revise'; round: number; workId: string; slot: number; agent: string; feedback: string }
@@ -576,7 +586,7 @@ export class MultiAgentOrchestrator {
 						const output = await locks[slot.index].run(() => slot.runner.runWork(work));
 						this._emit({
 							type: 'work-done', round, workId: work.id, slot: slot.index,
-							agent: slot.name, success: output.success,
+							agent: slot.name, success: output.success, error: output.error,
 						});
 						return { work, slot, output, error: undefined as string | undefined };
 					} catch (err) {
@@ -584,7 +594,7 @@ export class MultiAgentOrchestrator {
 						const output: IWorkOutput = { summary: '', success: false, error: message };
 						this._emit({
 							type: 'work-done', round, workId: work.id, slot: slot.index,
-							agent: slot.name, success: false,
+							agent: slot.name, success: false, error: message,
 						});
 						return { work, slot, output, error: message };
 					}
@@ -703,6 +713,10 @@ export class MultiAgentOrchestrator {
 			return {
 				work, workerSlot: worker.index, workerName: worker.name,
 				status: 'rejected', rounds, verdicts, output,
+				// Surface the worker's own error (e.g. an LLM/API failure) on the
+				// result: without this the rejection looks like a pure review
+				// verdict and the real cause is only buried in `output.error`.
+				error: output.error,
 			};
 		}
 
