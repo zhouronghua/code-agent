@@ -464,6 +464,29 @@ REPL 命令：
 - `/btw cancel` -- 取消当前正在执行的工具调用（长构建 / poll 等）
 - `exit` / `quit` -- 退出
 
+#### 多 agent 默认开启（3 槽位 + 双评审）
+
+**默认就是多 agent 模式**：一个任务也会起 3 个隔离的 agent —— 1 个干活，另外 2 个
+作为助理**独立 review** 它的改动，两个都投 `+1` 才算通过；任一 `-1` 必须带理由，
+理由回灌给干活的 agent 返工（最多 `max_review_rounds` 轮）。
+
+- 命令行：`code-agent "任务"` 直接走 3 槽位流程；多个任务 `code-agent "w1" "w2" "w3"`。
+- REPL：直接输入提示词即可，同样走 3 槽位流程（1 个 work → 1 worker + 2 reviewer）。
+- 关闭：`--no-multi-agent`，或 `config.yaml` 里 `multi_agent.enabled: false`。
+- `--batch` / `--parallel` 保持单 agent 语义（除非显式加 `--multi-agent`）。
+- 详见 `docs/multi-agent.md`。
+
+#### 底部固定行（状态 + 输入，永不被 agent 输出刷掉）
+
+终端**最后一行**是固定 footer：`<状态> │ <提示符><输入>`。agent 的所有输出都写在
+它上方的滚动区域（DECSTBM）里，所以：
+
+- 无论单 agent 还是多 agent，最后一行都不会被 agent 自己的打印冲掉；
+- 状态区实时显示 `Agent · running · <工具名> · 12s` 这类信息，长任务也能看出在跑什么；
+- 输入区始终可编辑（readline 的行编辑 / 历史 / Tab 补全照常工作），光标停在 footer 上；
+- 多 agent 分屏 TUI 的最后一行同样是输入行，输入的内容会作为新的 work item 排进下一轮，
+  `/quit` 在当前轮结束后取消。
+
 #### 撤回错误的 `/btw` 提示（`/btw-undo`）
 
 `/btw` 提示会写入三个地方，写错后不会自动消失：

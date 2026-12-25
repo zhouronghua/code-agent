@@ -805,13 +805,14 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 	};
 
 	// Multi-agent workflow: 3 isolated slots, review by the other two, finalize
-	// on 2x +1. Defaults keep the feature off until `--multi-agent` or
-	// `multi_agent.enabled: true` turns it on.
+	// on 2x +1. ON by default: a single task still gets three agents — one works
+	// and the other two review its changes independently. `--no-multi-agent` or
+	// `multi_agent.enabled: false` turns it off.
 	const ma = fileConfig.multi_agent;
 	const maIso = ma?.isolation;
 	const maMode = maIso?.mode;
 	const multiAgent: MultiAgentConfig = {
-		enabled: ma?.enabled === true,
+		enabled: ma?.enabled !== false,
 		agents: typeof ma?.agents === 'number' && ma.agents > 0 ? ma.agents : 3,
 		maxReviewRounds: typeof ma?.max_review_rounds === 'number' && ma.max_review_rounds > 0
 			? ma.max_review_rounds : 3,

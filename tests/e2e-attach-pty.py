@@ -132,6 +132,7 @@ def run_session(script, wait=9.0):
             os.chdir(WORKDIR)
             os.execvpe('node', ['node', cli_js,
                                 '--mode', 'ask',
+                                '--no-multi-agent',
                                 '--memory', 'off',
                                 '--tracing', 'off'], env)
         except Exception:

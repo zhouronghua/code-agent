@@ -124,7 +124,7 @@ env = {
 pid, fd = pty.fork()
 if pid == 0:
     try:
-        os.execvpe('node', ['node', CLI, '--mode', 'agent', '--memory', 'off', '--tracing', 'off'], env)
+        os.execvpe('node', ['node', CLI, '--mode', 'agent', '--memory', 'off', '--tracing', 'off', '--no-multi-agent'], env)
     except Exception:
         os._exit(127)
 

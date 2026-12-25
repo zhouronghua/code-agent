@@ -7,6 +7,7 @@
  *  CI), so the same code path works in both environments.
  *--------------------------------------------------------------------------------------------*/
 
+import * as readline from 'node:readline';
 import {
 	IAgentPaneState,
 	ITuiState,
@@ -23,22 +24,50 @@ export interface IMultiAgentTuiOptions {
 	title?: string;
 	/** Output stream (defaults to process.stdout; injectable for tests). */
 	out?: NodeJS.WriteStream;
+	/** Input stream (defaults to process.stdin; injectable for tests). */
+	input?: NodeJS.ReadStream;
 	/** Plain fallback logger used when the TUI is disabled / not a TTY. */
 	fallbackLog?: (agentIndex: number, agentName: string, line: string) => void;
+	/** Called when the user submits a line in the pinned input row. */
+	onSubmit?: (line: string) => void;
 }
 
 const MAX_LINES_PER_PANE = 2000;
 const RENDER_THROTTLE_MS = 30;
 
+/** A writable that swallows everything readline renders. */
+function createSink(out: NodeJS.WriteStream): any {
+	const sink: any = {
+		columns: out.columns || 120,
+		rows: out.rows || 40,
+		isTTY: true,
+		write: () => true,
+		end: () => sink,
+		on: () => sink,
+		once: () => sink,
+		off: () => sink,
+		addListener: () => sink,
+		removeListener: () => sink,
+		emit: () => false,
+	};
+	return sink;
+}
+
 export class MultiAgentTui {
 	private readonly _out: NodeJS.WriteStream;
+	private readonly _input: NodeJS.ReadStream;
+	private readonly _sink: any;
 	private readonly _state: ITuiState;
 	private _started = false;
 	private _renderTimer?: NodeJS.Timeout;
 	private _resizeHandler?: () => void;
+	private _rl?: readline.Interface;
+	private readonly _keypressHandler = () => this._syncInput();
 
 	constructor(private readonly _opts: IMultiAgentTuiOptions) {
 		this._out = _opts.out || process.stdout;
+		this._input = _opts.input || process.stdin;
+		this._sink = createSink(this._out);
 		this._state = {
 			title: _opts.title || 'Multi-Agent Workflow',
 			round: 0,
@@ -53,6 +82,7 @@ export class MultiAgentTui {
 				status: 'IDLE',
 				lines: [],
 			})),
+			input: { prompt: '> ', text: '', cursor: 0 },
 		};
 	}
 
@@ -68,6 +98,21 @@ export class MultiAgentTui {
 		this._out.write('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H');
 		this._resizeHandler = () => this._render();
 		this._out.on('resize', this._resizeHandler);
+		// Input: readline owns line editing / history, its rendering goes to a
+		// sink and the pinned input row draws `rl.line` / `rl.cursor` itself.
+		if (this._input.isTTY) {
+			this._rl = readline.createInterface({
+				input: this._input,
+				output: this._sink,
+				terminal: true,
+			});
+			this._input.on('keypress', this._keypressHandler);
+			this._rl.on('line', (line: string) => {
+				this._state.input = { prompt: '> ', text: '', cursor: 0 };
+				this._scheduleRender();
+				this._opts.onSubmit?.(line);
+			});
+		}
 		this._render();
 	}
 
@@ -81,6 +126,11 @@ export class MultiAgentTui {
 		if (this._resizeHandler) {
 			this._out.off('resize', this._resizeHandler);
 			this._resizeHandler = undefined;
+		}
+		if (this._rl) {
+			this._input.off('keypress', this._keypressHandler);
+			try { this._rl.close(); } catch { /* already closed */ }
+			this._rl = undefined;
 		}
 		// Restore cursor + main screen buffer.
 		this._out.write('\x1b[?25h\x1b[?1049l');
@@ -129,6 +179,16 @@ export class MultiAgentTui {
 		return this._state;
 	}
 
+	private _syncInput(): void {
+		if (!this._rl) return;
+		const text = this._rl.line ?? '';
+		const cursor = this._rl.cursor ?? 0;
+		const cur = this._state.input;
+		if (cur && cur.text === text && cur.cursor === cursor) return;
+		this._state.input = { prompt: '> ', text, cursor };
+		this._scheduleRender();
+	}
+
 	private _scheduleRender(): void {
 		if (!this._started || this._renderTimer) return;
 		this._renderTimer = setTimeout(() => {
@@ -141,6 +201,8 @@ export class MultiAgentTui {
 		if (!this._started) return;
 		const cols = this._out.columns || 120;
 		const rows = this._out.rows || 40;
+		this._sink.columns = cols;
+		this._sink.rows = rows;
 		this._out.write(renderScreen(this._state, cols, rows));
 	}
 }

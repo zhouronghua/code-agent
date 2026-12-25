@@ -495,10 +495,30 @@ class SlotLock {
 export class MultiAgentOrchestrator {
 	private readonly _agentCount: number;
 	private readonly _maxReviewRounds: number;
+	/** Works waiting to be picked up; `queueWork` appends while a run is live. */
+	private _queue: IWorkItem[] = [];
+	/** Set by `cancel()`: stop after the current round. */
+	private _cancelled = false;
 
 	constructor(private readonly _options: IMultiAgentOptions) {
 		this._agentCount = Math.max(1, _options.agentCount ?? 3);
 		this._maxReviewRounds = Math.max(1, _options.maxReviewRounds ?? 3);
+	}
+
+	/**
+	 * Add a work item to the queue.
+	 *
+	 * Called before `run()` to seed the queue, or while a run is in progress
+	 * (the pinned input row in the multi-agent TUI) — the next round picks it up.
+	 */
+	queueWork(work: IWorkItem): void {
+		this._queue.push(work);
+	}
+
+	/** Stop after the current round and drop anything still queued. */
+	cancel(): void {
+		this._cancelled = true;
+		this._queue = [];
 	}
 
 	async run(works: readonly IWorkItem[]): Promise<IMultiAgentResult> {
@@ -531,13 +551,14 @@ export class MultiAgentOrchestrator {
 		});
 
 		const results: IWorkResult[] = [];
-		const queue = [...works];
+		// `this._queue` stays live: `queueWork()` may append while a round runs.
+		this._queue = [...this._queue, ...works];
 		let round = 0;
 
 		try {
-			while (queue.length > 0) {
+			while (this._queue.length > 0 && !this._cancelled) {
 				round++;
-				const batch = queue.splice(0, this._agentCount);
+				const batch = this._queue.splice(0, this._agentCount);
 				const assignments = batch.map((work, i) => ({ work, slot: slots[i] }));
 				this._emit({ type: 'round-start', round, workIds: batch.map(w => w.id) });
 

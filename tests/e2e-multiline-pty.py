@@ -120,6 +120,7 @@ def run_session(script, wait=9.0):
         try:
             os.execvpe('node', ['node', os.environ.get('CLI_JS', 'build/agent-cli.js'),
                                 '--mode', 'ask',
+                                '--no-multi-agent',
                                 '--memory', 'off',
                                 '--tracing', 'off'], env)
         except Exception:

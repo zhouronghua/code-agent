@@ -21,7 +21,6 @@
  *    4. ~/.agents/config.yaml (legacy ~/.agent / ~/.codeagent still read)
  *--------------------------------------------------------------------------------------------*/
 
-import * as readline from 'node:readline';
 import * as nodePath from 'node:path';
 import * as nodeOs from 'node:os';
 import * as nodeCrypto from 'node:crypto';
@@ -105,6 +104,8 @@ import {
 } from '../../src/vs/workbench/contrib/agent/common/agentMultiAgent';
 import { AgentLoopSlotRunner } from './multiAgentRunner';
 import { MultiAgentTui } from './multiAgentTui';
+import { PinnedFooter } from './pinnedFooter';
+import { formatFooterStatus } from '../../src/vs/workbench/contrib/agent/common/agentFooter';
 
 const C = {
 	reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
@@ -814,6 +815,9 @@ function parseArgs(): CLIOptions {
 			case '--multi-agent':
 				opts.multiAgent = true;
 				break;
+			case '--no-multi-agent':
+				opts.multiAgent = false;
+				break;
 			case '--works-file':
 				i++;
 				opts.worksFile = args[i];
@@ -996,6 +1000,10 @@ Options:
                               other two review each work and must both vote +1
                               before it is finalized (Gerrit patch / Gitee MR
                               + CI). A -1 reason is fed back for revision.
+                              DEFAULT ON: a single task still gets 3 agents
+                              (1 works, 2 review). Use --no-multi-agent to run
+                              the classic single-agent loop instead.
+  --no-multi-agent            Disable the default multi-agent workflow
   --works-file <json>         JSON array of work items for --multi-agent
   --isolation <mode>          Per-agent isolation: worktree|copy|dir|container
   --isolation-root <dir>      Root dir for per-agent workspaces (default .multi-agent)
@@ -1328,7 +1336,7 @@ async function createServices(resolved: ResolvedConfig, memoryOverride?: 'on' | 
 	return { config, llmProvider, toolRegistry, checkpointManager, memoryClient, mcpTransports };
 }
 
-function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions) {
+function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions, onStatus?: (status: string) => void) {
 	if (opts.streaming) {
 		agentLoop.onDidStreamToken(token => {
 			process.stdout.write(token);
@@ -1345,6 +1353,13 @@ function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions) {
 					const argsStr = JSON.stringify(tc.arguments).substring(0, 120);
 					log(C.cyan, 'TOOL', `${tc.name}(${argsStr}...)`);
 				}
+				// The pinned footer shows which tool is running, so a long build
+				// does not look like a hung prompt.
+				onStatus?.(formatFooterStatus({
+					mode: 'Agent',
+					running: true,
+					tool: msg.toolCalls.map(tc => tc.name).join(', '),
+				}));
 			}
 			if (msg.content && !opts.streaming) {
 				log(C.green, 'AGENT', msg.content);
@@ -1619,11 +1634,16 @@ function printMultiAgentResult(result: IMultiAgentResult): void {
 	}
 }
 
-async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLoader: SkillsLoader) {
+async function runMultiAgentMode(
+	opts: CLIOptions,
+	resolved: ResolvedConfig,
+	skillsLoader: SkillsLoader,
+	runOptions: { fromRepl?: boolean } = {},
+) {
 	const works = loadWorkItems(opts);
 	if (works.length === 0) {
 		console.error(`${C.red}[MULTI]${C.reset} no work items: pass tasks or --works-file <json>`);
-		process.exitCode = 2;
+		if (!runOptions.fromRepl) process.exitCode = 2;
 		return;
 	}
 
@@ -1633,8 +1653,10 @@ async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, ski
 	const startedAt = Date.now();
 
 	// Split-screen UI: one pane per agent + a bottom status bar (working path,
-	// isolation root, per-agent status, progress). Falls back to plain logs when
-	// stdout is not a TTY or --no-tui is passed.
+	// isolation root, per-agent status, progress) + a pinned input row. Falls
+	// back to plain logs when stdout is not a TTY or --no-tui is passed.
+	let orchestrator: MultiAgentOrchestrator | undefined;
+	let queuedCount = 0;
 	const tui = new MultiAgentTui({
 		enabled: !opts.noTui,
 		agentCount: ma.agents,
@@ -1642,6 +1664,28 @@ async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, ski
 		isolationRoot: isolation.rootDir,
 		worksTotal: works.length,
 		fallbackLog: (_slotIndex, agentName, line) => log(C.cyan, agentName.toUpperCase(), line),
+		onSubmit: (line: string) => {
+			const text = line.trim();
+			if (!text) return;
+			if (text === '/quit' || text === 'exit' || text === 'quit') {
+				orchestrator?.cancel();
+				tui.setFooter('cancelling after the current round…');
+				return;
+			}
+			// Any other line becomes a new work item for the next round.
+			queuedCount++;
+			const work: IWorkItem = {
+				id: `work-${works.length + queuedCount}`,
+				title: text.split('\n')[0].slice(0, 80),
+				description: text,
+				target: 'none',
+			};
+			orchestrator?.queueWork(work);
+			tui.setFooter(`queued ${work.id}: ${work.title}`);
+			for (let i = 0; i < tui.state.agents.length; i++) {
+				tui.log(i, `[user] queued ${work.id}: ${work.title}`);
+			}
+		},
 	});
 
 	if (!tui.enabled) {
@@ -1653,7 +1697,7 @@ async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, ski
 	}
 
 	const extraSystemPrompt = buildSkillsContext(skillsLoader, opts.useSkill, undefined) || undefined;
-	const orchestrator = new MultiAgentOrchestrator({
+	orchestrator = new MultiAgentOrchestrator({
 		agentCount: ma.agents,
 		maxReviewRounds: opts.maxReviewRounds || ma.maxReviewRounds,
 		isolation,
@@ -1693,7 +1737,7 @@ async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, ski
 	}
 
 	const failed = result.results.filter(r => r.status !== 'approved');
-	process.exitCode = failed.length > 0 ? 1 : 0;
+	if (!runOptions.fromRepl) process.exitCode = failed.length > 0 ? 1 : 0;
 }
 
 /**
@@ -2218,7 +2262,14 @@ async function main() {
 	// Runs for every execution mode, but not for the info-only commands above.
 	await setupTracing(AGENT_VERSION, opts.tracing);
 
-	if (opts.multiAgent || (resolved.multiAgent.enabled && (opts.tasks.length > 0 || opts.worksFile))) {
+	// Multi-agent is the DEFAULT: a single task still gets three agents — one
+	// works, the other two review its changes independently. `--no-multi-agent`
+	// (or `multi_agent.enabled: false`) restores the classic single-agent loop.
+	// `--batch` and `--parallel` keep their own single-agent semantics unless
+	// `--multi-agent` is passed explicitly.
+	const multiAgentOn = opts.multiAgent === true
+		|| (opts.multiAgent !== false && resolved.multiAgent.enabled && !opts.batch && !opts.parallel);
+	if (multiAgentOn && (opts.tasks.length > 0 || opts.worksFile)) {
 		await runMultiAgentMode(opts, resolved, skillsLoader);
 		return;
 	}
@@ -2282,7 +2333,10 @@ async function main() {
 		agentLoop.setExtraSystemPrompt(extraPrompt);
 	}
 
-	attachAgentListeners(agentLoop, opts);
+	// The pinned footer is created further down (after the banner); this holder
+	// lets the agent listeners report status before it exists.
+	let onFooterStatus: ((status: string) => void) | undefined;
+	attachAgentListeners(agentLoop, opts, status => onFooterStatus?.(status));
 
 	// ---- Session management ----
 	let currentSessionId: string | undefined;
@@ -2373,11 +2427,18 @@ async function main() {
 	};
 
 	// ---- Interactive REPL (event-driven, allows /btw during agent execution) ----
-	const rl = readline.createInterface({
+	//
+	// The last terminal row is a PINNED footer (status + prompt + input). Agent
+	// output is written into a scroll region above it, so the line the user is
+	// typing into is never scrolled away by the agent's own printing. readline
+	// still owns line editing / history / completion; its rendering goes to a
+	// sink and the footer draws `rl.line` / `rl.cursor` itself.
+	const footer = new PinnedFooter({
+		out: process.stdout,
 		input: process.stdin,
-		output: process.stdout,
 		completer: createCompleter(sessionManager, skillsLoader, taskLogManager),
 	});
+	const rl = footer.rl;
 	console.log(`${C.dim}Commands: /mode, /profile, /profiles, /stream, /skill, /skills, /parallel, /btw, /btw-undo, /help, exit${C.reset}`);
 	console.log(`${C.dim}Session:  /save, /sessions [/all], /resume [id], /new, /auto-save, /delete-session${C.reset}`);
 	console.log(`${C.dim}Tasks:   /tasks, /task <id>, /delete-task <id>${C.reset}`);
@@ -2386,6 +2447,14 @@ async function main() {
 	console.log(`${C.dim}Tip: press Tab to auto-complete commands like /resume, /mode, /profile, /skill${C.reset}`);
 	console.log(`${C.dim}Tip: multi-line input — paste a block (sent as ONE task), or end a line with \\ to continue; bare /btw opens a multi-line hint block ended by "."${C.reset}`);
 	console.log(`${C.dim}Tip: drag a file into the terminal (or paste its path) and its content is inlined into the prompt — /btw hints too${C.reset}\n`);
+	// Start the pinned footer AFTER the banner: everything printed above stays in
+	// the scrollback, and from here on the last row belongs to the footer.
+	footer.start();
+
+	// Multi-agent is the default for REPL prompts too: one task → 1 worker + 2
+	// reviewers. `--no-multi-agent` / `multi_agent.enabled: false` opts out.
+	const replMultiAgent = opts.multiAgent === true
+		|| (opts.multiAgent !== false && resolved.multiAgent.enabled);
 
 	let agentIsRunning = false;
 	const bufferedLines: string[] = [];
@@ -2461,24 +2530,33 @@ async function main() {
 	};
 
 	const displayPrompt = () => {
+		// The prompt lives in the pinned footer (last row), so it is never scrolled
+		// away by agent output. `footer.setPrompt` only changes the prompt part;
+		// the status part is owned by `setFooterStatus`.
 		// A `/btw` block is open: show a distinct prompt so the user can see that
 		// lines are being collected into one multi-line hint rather than queued.
 		if (multiLine.isComposing) {
 			const collected = multiLine.pendingLineCount;
-			process.stdout.write(`${C.bold}${C.magenta}btw${collected > 0 ? `[${collected}]` : ''}> ${C.reset}`);
+			footer.setPrompt(`btw${collected > 0 ? `[${collected}]` : ''}> `);
 			return;
 		}
 		// A trailing backslash promised a continuation line.
 		if (multiLine.isAwaitingContinuation) {
-			process.stdout.write(`${C.dim}...> ${C.reset}`);
+			footer.setPrompt('...> ');
 			return;
 		}
 		if (agentIsRunning) {
-			process.stdout.write(`${C.bold}${C.yellow}[running - /btw to intervene]${C.reset} `);
+			footer.setPrompt('[running - /btw to intervene] ');
 		} else {
-			process.stdout.write(`${C.bold}${C.blue}${currentModeLabel()}> ${C.reset}`);
+			footer.setPrompt(`${currentModeLabel()}> `);
 		}
 	};
+
+	/** Update the status half of the pinned footer. */
+	const setFooterStatus = (status: string) => footer.setStatus(status);
+	const idleFooterStatus = () => setFooterStatus(formatFooterStatus({ mode: currentModeLabel() }));
+	onFooterStatus = setFooterStatus;
+	idleFooterStatus();
 
 	/**
 	 * Run one task body: skills context, model routing, the agent loop, and the
@@ -2489,6 +2567,8 @@ async function main() {
 	 * cleared the flag itself, which made a concurrent `/btw` see "idle" mid-run.)
 	 */
 	const processTask = async (task: string) => {
+		const startedAt = Date.now();
+		setFooterStatus(formatFooterStatus({ mode: currentModeLabel(), running: true }));
 		try {
 			// Rebuild skills context with the actual task for auto-matching
 			const taskExtra = buildSkillsContext(skillsLoader, undefined, task);
@@ -2505,6 +2585,12 @@ async function main() {
 			taskLogManager.saveTaskLog(taskLog);
 		} catch (err: any) {
 			log(C.red, 'ERROR', err.message);
+		} finally {
+			setFooterStatus(formatFooterStatus({
+				mode: currentModeLabel(),
+				error: !!agentLoop.lastTaskError,
+				elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+			}));
 		}
 	};
 
@@ -2578,6 +2664,7 @@ async function main() {
 			console.error('Error during graceful exit:', e);
 		}
 		rl.close();
+		footer.dispose();
 		agentLoop.dispose();
 		// Flush any pending Langfuse spans before exit.
 		await flushTracing();
@@ -2995,13 +3082,47 @@ async function main() {
 	 *
 	 * `agentIsRunning` is what the line handler reads to decide whether a new line
 	 * is a prompt that must queue behind this one.
+	 *
+	 * Multi-agent is the default: the task becomes one work item, one slot works
+	 * on it and the other two review the change independently. `--no-multi-agent`
+	 * (or `multi_agent.enabled: false`) keeps the classic single-agent loop.
 	 */
 	const runAgentTask = async (task: string): Promise<void> => {
 		agentIsRunning = true;
 		try {
-			await processTask(task);
+			if (replMultiAgent) {
+				await runMultiAgentForTask(task);
+			} else {
+				await processTask(task);
+			}
 		} finally {
 			agentIsRunning = false;
+		}
+	};
+
+	/**
+	 * Run one REPL prompt through the 3-slot multi-agent workflow.
+	 *
+	 * The multi-agent TUI owns the whole screen (alternate screen), so the pinned
+	 * footer is stopped first and restarted afterwards — the two UIs never fight
+	 * over the last row.
+	 */
+	const runMultiAgentForTask = async (task: string): Promise<void> => {
+		const startedAt = Date.now();
+		setFooterStatus(formatFooterStatus({ mode: 'Multi', running: true }));
+		footer.stop();
+		try {
+			const maOpts: CLIOptions = { ...opts, tasks: [task], worksFile: undefined, multiAgent: true };
+			await runMultiAgentMode(maOpts, resolved, skillsLoader, { fromRepl: true });
+		} catch (err: any) {
+			log(C.red, 'ERROR', err.message);
+		} finally {
+			footer.start();
+			footer.refresh();
+			setFooterStatus(formatFooterStatus({
+				mode: currentModeLabel(),
+				elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+			}));
 		}
 	};
 

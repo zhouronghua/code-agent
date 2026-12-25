@@ -5,6 +5,11 @@ agent slots**. Each slot works on one item; the **other two** agents review it.
 A work is only finalized after **both reviewers vote `+1`**. A `-1` carries a
 reason that is fed back to the worker so it can improve and be re-reviewed.
 
+**Multi-agent is the DEFAULT.** A single task still gets three agents: one
+works on it and the other two act as assistants, independently reviewing the
+change. Turn it off with `--no-multi-agent` (or `multi_agent.enabled: false`)
+to run the classic single-agent loop.
+
 ```
 Round N (up to 3 works)
   slot 0 ── work w1 ──┐
@@ -24,14 +29,20 @@ Next round: remaining works (fewer than 3 → unassigned slots still exist and r
 ## Usage
 
 ```bash
+# Default: one task → 1 worker + 2 reviewers
+code-agent "fix the dot kernel"
+
 # Positional tasks (each becomes a work item)
-code-agent --multi-agent "work 1" "work 2" "work 3"
+code-agent "work 1" "work 2" "work 3"
 
 # Structured work items (target/repo/branch drive the finalize step)
-code-agent --multi-agent --works-file works.json
+code-agent --works-file works.json
+
+# Classic single-agent loop
+code-agent --no-multi-agent "single-agent task"
 
 # Isolation overrides
-code-agent --multi-agent \
+code-agent \
   --isolation worktree \
   --isolation-root .multi-agent \
   --python-path /opt/venv \
@@ -40,6 +51,13 @@ code-agent --multi-agent \
   --isolation-env INTERNAL_GCU_SIM=DRACO,ENABLE_GCU_SIM_FLASH=1 \
   "work 1" "work 2" "work 3"
 ```
+
+In the interactive REPL, every prompt goes through the same 3-slot workflow by
+default (one work item → 1 worker + 2 reviewers). The last terminal row is a
+**pinned footer** (status + prompt + input) that agent output can never scroll
+away; in the multi-agent split-screen TUI the same row is the input line, and
+anything typed there is queued as a new work item for the next round
+(`/quit` cancels after the current round).
 
 `works.json`:
 
@@ -125,6 +143,10 @@ cwd: /work/repo | root: /work/repo/.multi-agent | agent-1: WORKING w1 | agent-2:
 - The status bar shows the working path (`cwd`), the isolation root, every
   agent's current status (`IDLE` / `WORKING` / `REVIEWING` / `REVISED` /
   `FINALIZING` / `DONE` / `REJECTED` / `FAILED`) and the approved count.
+- The **last row is a pinned input line** (`> ` + typed text). It is redrawn on
+  every frame, so agent output in the panes can never scroll it away. Anything
+  typed there is queued as a new work item for the next round; `/quit` cancels
+  after the current round.
 - When stdout is not a TTY (piped / CI) or `--no-tui` is passed, the same events
   are printed as plain line logs instead.
 
@@ -132,7 +154,7 @@ cwd: /work/repo | root: /work/repo/.multi-agent | agent-1: WORKING w1 | agent-2:
 
 ```yaml
 multi_agent:
-  enabled: false            # --multi-agent turns it on per run
+  enabled: true             # default on; --no-multi-agent turns it off
   agents: 3
   max_review_rounds: 3
   isolation:

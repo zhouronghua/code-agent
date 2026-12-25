@@ -257,9 +257,12 @@ rules:
 # the worker for revision. When fewer than 3 works remain, the unassigned slots
 # are still created and act as reviewers.
 #
-# Enable per run with `--multi-agent` (or `multi_agent.enabled: true`):
-#   code-agent --multi-agent "work 1" "work 2" "work 3"
-#   code-agent --multi-agent --works-file works.json
+# DEFAULT ON: a single task still gets three agents — one works, the other two
+# review its changes independently. Turn it off with `--no-multi-agent` or
+# `multi_agent.enabled: false` to run the classic single-agent loop.
+#   code-agent "work 1" "work 2" "work 3"
+#   code-agent --works-file works.json
+#   code-agent --no-multi-agent "single-agent task"
 #
 # Isolation: every slot gets its own workspace (git worktree / copy / dir /
 # container) and its own environment (HOME, AGENT_HOME, PYTHONPATH,
@@ -267,7 +270,7 @@ rules:
 # agent's edits, caches or preloaded libraries never leak into another.
 #
 # multi_agent:
-#   enabled: false            # default off; --multi-agent turns it on
+#   enabled: true             # default on; --no-multi-agent turns it off
 #   agents: 3                 # number of isolated slots (default 3)
 #   max_review_rounds: 3      # review/revision rounds before a work is rejected
 #   isolation:
