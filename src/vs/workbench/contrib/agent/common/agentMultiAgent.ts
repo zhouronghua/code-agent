@@ -154,7 +154,7 @@ export class AgentEnvironment {
 
 		switch (this._spec.mode) {
 			case 'worktree':
-				this._prepareWorktree();
+				this._populateWorkspace();
 				break;
 			case 'copy':
 				this._prepareCopy();
@@ -174,10 +174,15 @@ export class AgentEnvironment {
 		this._prepared = true;
 	}
 
-	private _prepareWorktree(): void {
-		// A git worktree gives each agent its own checkout + index while sharing
-		// the object store, so `git diff` / `git commit` in one slot never moves
-		// another slot's HEAD.
+	/**
+	 * Populate the slot's workspace from the base repo.
+	 *
+	 * A git worktree gives each agent its own checkout + index while sharing the
+	 * object store, so `git diff` / `git commit` in one slot never moves another
+	 * slot's HEAD and the base repo's working tree is never touched. Falls back
+	 * to a plain copy when the base is not a git repo (or has no HEAD yet).
+	 */
+	private _populateWorkspace(): void {
 		const isGit = spawnSync('git', ['-C', this._spec.baseDir, 'rev-parse', '--git-dir'], { encoding: 'utf-8' });
 		if (isGit.status === 0) {
 			const res = spawnSync(
@@ -196,7 +201,11 @@ export class AgentEnvironment {
 	}
 
 	private _prepareCopy(): void {
-		const exclude = new Set(this._spec.exclude || ['node_modules', '.git']);
+		// `.git` is kept by default: the finalize step needs `git diff` / commit /
+		// push, and dropping it would silently break Gerrit/Gitee delivery. Only
+		// `node_modules` (huge, reproducible) is skipped unless the caller says
+		// otherwise.
+		const exclude = new Set(this._spec.exclude || ['node_modules']);
 		const rootAbs = nodePath.resolve(this._spec.rootDir);
 		fs.mkdirSync(this.workspaceDir, { recursive: true });
 		fs.cpSync(this._spec.baseDir, this.workspaceDir, {
@@ -216,7 +225,10 @@ export class AgentEnvironment {
 		if (!this._spec.containerImage) {
 			throw new Error('isolation mode "container" requires containerImage');
 		}
-		fs.mkdirSync(this.workspaceDir, { recursive: true });
+		// The container mounts the slot workspace, so it must already contain the
+		// repo (worktree or copy) — an empty mount would give the agent nothing to
+		// work on.
+		this._populateWorkspace();
 		const name = `code-agent-slot-${this.slotIndex + 1}-${process.pid}-${Date.now()}`;
 		const args = [
 			'run', '-d', '--name', name,

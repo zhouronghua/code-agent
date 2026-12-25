@@ -20,6 +20,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
 	AgentEnvironment,
 	IIsolationSpec,
@@ -51,6 +52,7 @@ import {
 	ITuiState,
 } from 'vs/workbench/contrib/agent/common/agentMultiAgentTui';
 import { MultiAgentTui } from '../vs-core/node-runtime/multiAgentTui';
+import { defaultMultiAgentRoot } from 'vs/workbench/contrib/agent/common/agentConfig';
 
 let passed = 0;
 let failed = 0;
@@ -603,6 +605,104 @@ console.log('\n[7c] orchestrator emits review-start / finalize-start');
 	const rs = events.find(e => e.type === 'review-start');
 	eq(rs.reviewers.sort().join(','), '1,2', 'review-start names the two reviewers');
 	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 8. Per-agent working directory isolation (same repo, separate worktrees)
+// ---------------------------------------------------------------------------
+
+function makeGitRepo(tag: string): string {
+	const dir = tmpRoot(tag);
+	spawnSync('git', ['init', '-q'], { cwd: dir });
+	spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+	spawnSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+	fs.writeFileSync(nodePath.join(dir, 'a.txt'), 'hello\n');
+	fs.writeFileSync(nodePath.join(dir, '.gitignore'), 'node_modules/\n');
+	fs.mkdirSync(nodePath.join(dir, 'node_modules', 'pkg'), { recursive: true });
+	fs.writeFileSync(nodePath.join(dir, 'node_modules', 'pkg', 'index.js'), 'x');
+	spawnSync('git', ['add', 'a.txt', '.gitignore'], { cwd: dir });
+	spawnSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+	return dir;
+}
+
+console.log('\n[8a] worktree mode: each agent has its own working directory');
+{
+	const repo = makeGitRepo('wt');
+	const root = tmpRoot('wt-root');
+	const spec: IIsolationSpec = { mode: 'worktree', baseDir: repo, rootDir: root };
+	const env0 = new AgentEnvironment(0, spec);
+	const env1 = new AgentEnvironment(1, spec);
+	await env0.prepare();
+	await env1.prepare();
+
+	ok(fs.existsSync(nodePath.join(env0.workspaceDir, 'a.txt')), 'slot 0 has the repo file');
+	ok(fs.existsSync(nodePath.join(env1.workspaceDir, 'a.txt')), 'slot 1 has the repo file');
+	ok(env0.workspaceDir !== env1.workspaceDir, 'slots have distinct working directories');
+
+	// Slot 0 edits its own file: slot 1 and the base repo must not see it.
+	fs.writeFileSync(nodePath.join(env0.workspaceDir, 'a.txt'), 'changed by slot 0\n');
+	eq(fs.readFileSync(nodePath.join(env1.workspaceDir, 'a.txt'), 'utf-8'), 'hello\n', 'slot 1 is unaffected by slot 0 edit');
+	eq(fs.readFileSync(nodePath.join(repo, 'a.txt'), 'utf-8'), 'hello\n', 'base repo is unaffected by slot 0 edit');
+
+	// Each slot's git diff only shows its own change.
+	const diff0 = await env0.exec('git diff HEAD');
+	ok(diff0.stdout.includes('changed by slot 0'), 'slot 0 git diff shows its own change');
+	const diff1 = await env1.exec('git diff HEAD');
+	eq(diff1.stdout.trim(), '', 'slot 1 git diff is clean');
+
+	// The base repo's working tree stays clean (no workspace pollution).
+	const status = spawnSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf-8' });
+	eq(status.stdout.trim(), '', 'base repo working tree stays clean');
+
+	await env0.dispose();
+	await env1.dispose();
+	fs.rmSync(root, { recursive: true, force: true });
+	fs.rmSync(repo, { recursive: true, force: true });
+}
+
+console.log('\n[8b] copy mode: keeps .git, skips node_modules, base repo untouched');
+{
+	const repo = makeGitRepo('cp');
+	const root = tmpRoot('cp-root');
+	const spec: IIsolationSpec = { mode: 'copy', baseDir: repo, rootDir: root };
+	const env = new AgentEnvironment(0, spec);
+	await env.prepare();
+
+	ok(fs.existsSync(nodePath.join(env.workspaceDir, '.git')), 'copy mode keeps .git (finalize needs git)');
+	ok(!fs.existsSync(nodePath.join(env.workspaceDir, 'node_modules')), 'copy mode skips node_modules');
+	ok(fs.existsSync(nodePath.join(env.workspaceDir, 'a.txt')), 'copy mode copies repo files');
+
+	fs.writeFileSync(nodePath.join(env.workspaceDir, 'a.txt'), 'changed in copy\n');
+	eq(fs.readFileSync(nodePath.join(repo, 'a.txt'), 'utf-8'), 'hello\n', 'base repo unaffected by copy edit');
+	const diff = await env.exec('git diff HEAD');
+	ok(diff.stdout.includes('changed in copy'), 'copy mode git diff works');
+
+	await env.dispose();
+	fs.rmSync(root, { recursive: true, force: true });
+	fs.rmSync(repo, { recursive: true, force: true });
+}
+
+console.log('\n[8c] container mode requires an image; default root is outside the repo');
+{
+	const repo = makeGitRepo('ct');
+	const root = tmpRoot('ct-root');
+	const env = new AgentEnvironment(0, { mode: 'container', baseDir: repo, rootDir: root });
+	let threw = false;
+	try {
+		await env.prepare();
+	} catch (err) {
+		threw = /containerImage/.test((err as Error).message);
+	}
+	ok(threw, 'container mode without containerImage throws a clear error');
+
+	const defaultRoot = defaultMultiAgentRoot(repo);
+	ok(!defaultRoot.startsWith(repo), 'default isolation root is outside the repo');
+	ok(defaultRoot.includes('.agents'), 'default isolation root lives under ~/.agents');
+	eq(defaultMultiAgentRoot(repo), defaultMultiAgentRoot(repo), 'default root is stable');
+	ok(defaultMultiAgentRoot(repo) !== defaultMultiAgentRoot(repo + '-other'), 'different repos get different roots');
+
+	fs.rmSync(root, { recursive: true, force: true });
+	fs.rmSync(repo, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------------------

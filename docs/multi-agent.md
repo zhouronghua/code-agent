@@ -75,7 +75,9 @@ the worker exactly what to do for each target:
 ## Isolation
 
 Every slot gets its own workspace and its own environment, so one agent's edits,
-caches or preloaded libraries never leak into another:
+caches or preloaded libraries never leak into another. The default isolation
+root is **outside the repository** (`~/.agents/multi-agent/<repo>-<hash>`), so
+the main working tree is never polluted by the agents' workspaces.
 
 | Layer | Per-slot value |
 |---|---|
@@ -92,11 +94,14 @@ caches or preloaded libraries never leak into another:
 Isolation modes:
 
 - `worktree` (default): `git worktree add --detach <workspace> HEAD` — own
-  checkout + index, shared object store; falls back to `copy` when the base dir
-  is not a git repo.
-- `copy`: copy the base dir (excluding `node_modules`, `.git`, and the isolation root).
+  checkout + index, shared object store; the base repo's working tree is never
+  touched and one slot's `git commit` never moves another slot's HEAD. Falls
+  back to `copy` when the base dir is not a git repo (or has no HEAD yet).
+- `copy`: copy the base dir (including `.git`, so `git diff` / commit / push
+  still work in finalize; `node_modules` and the isolation root are skipped).
 - `dir`: empty workspace directory.
-- `container`: `docker run -d --name … -v <workspace>:/workspace -w /workspace <image> sleep infinity`;
+- `container`: populate the workspace (worktree/copy), then
+  `docker run -d --name … -v <workspace>:/workspace -w /workspace <image> sleep infinity`;
   commands run through `docker exec` with the isolation env forwarded.
 
 ## Split-screen UI

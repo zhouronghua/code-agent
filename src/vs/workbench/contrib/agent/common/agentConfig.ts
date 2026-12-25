@@ -16,6 +16,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import * as crypto from 'node:crypto';
 import { IAgentConfig, DEFAULT_AGENT_CONFIG } from 'vs/workbench/services/agent/common/agentModels';
 import { agentHomeDirs, agentHomeFileCandidates } from './agentHome';
 import { BUNDLED_MODELS_FILE, bundledAssetPath } from './bundledAssets';
@@ -686,6 +687,22 @@ function normalizeTokenBudgets(maxContextTokens: number, maxOutputTokens: number
 	};
 }
 
+/**
+ * Default root for the per-agent isolated workspaces.
+ *
+ * Deliberately OUTSIDE the repository: putting `.multi-agent/` inside the repo
+ * would pollute the main working tree (untracked files, search/build scans) and
+ * is exactly the "agents affect each other in the current repo" problem the
+ * isolation is meant to prevent. The path is keyed by the repo's absolute path
+ * so two repos with the same basename never share workspaces.
+ */
+export function defaultMultiAgentRoot(cwd: string): string {
+	const abs = path.resolve(cwd);
+	const base = path.basename(abs) || 'repo';
+	const hash = crypto.createHash('sha1').update(abs).digest('hex').slice(0, 8);
+	return path.join(os.homedir(), '.agents', 'multi-agent', `${base}-${hash}`);
+}
+
 export function loadConfig(cliProfile?: string): ResolvedConfig {
 	let fileConfig: ConfigFile = {};
 	const configPath = findConfigFile();
@@ -801,7 +818,7 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		isolation: {
 			mode: maMode === 'copy' || maMode === 'dir' || maMode === 'container' || maMode === 'worktree'
 				? maMode : 'worktree',
-			rootDir: maIso?.root_dir || '.multi-agent',
+			rootDir: maIso?.root_dir || defaultMultiAgentRoot(process.cwd()),
 			containerImage: maIso?.container_image,
 			pythonPath: maIso?.python_path,
 			preloadLibs: maIso?.preload_libs || [],
