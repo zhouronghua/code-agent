@@ -47,7 +47,7 @@ export interface IAgentLoopRunnerOptions {
 	/** Extra system prompt appended to every slot's system prompt. */
 	readonly extraSystemPrompt?: string;
 	/** Progress log sink (one line per phase). */
-	readonly onLog?: (slotName: string, message: string) => void;
+	readonly onLog?: (slotIndex: number, slotName: string, message: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +170,27 @@ export function extractUrl(text: string, pattern: RegExp): string | undefined {
 	return m ? m[0] : undefined;
 }
 
+/**
+ * Parse the final CI status from a finalize answer.
+ *
+ * The worker is asked to monitor CI until it passes, so the LAST status word in
+ * the reply is the authoritative one (e.g. "CI failed first, then passed after
+ * retry" → passed). Returns `undefined` when the reply never mentions a CI
+ * status, so a `target: none` work is not misread as a CI failure.
+ */
+export function parseCiStatus(text: string): 'passed' | 'failed' | undefined {
+	const t = text || '';
+	if (!/\b(ci|pipeline|check|checks|job|mr|merge request)\b/i.test(t)) return undefined;
+	const re = /\b(pass|passed|passing|success|succeeded|green|fail|failed|failing|failure|red)\b/gi;
+	let last: 'passed' | 'failed' | undefined;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(t)) !== null) {
+		const word = m[1].toLowerCase();
+		last = /^(pass|passed|passing|success|succeeded|green)$/.test(word) ? 'passed' : 'failed';
+	}
+	return last;
+}
+
 /** Capture the uncommitted diff of a slot's workspace (best effort). */
 export async function captureWorkspaceDiff(env: AgentEnvironment): Promise<string | undefined> {
 	const res = await env.exec('git diff HEAD 2>/dev/null || git diff 2>/dev/null', { timeoutMs: 15_000 });
@@ -191,7 +212,7 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 	) { }
 
 	private _log(message: string): void {
-		this._options.onLog?.(this._slot.name, message);
+		this._options.onLog?.(this._slot.index, this._slot.name, message);
 	}
 
 	private _provider(): ILLMProvider {
@@ -281,10 +302,8 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 		const { text, error } = await this._runPrompt(prompt, AgentMode.Agent);
 		const patchUrl = extractUrl(text, /https?:\/\/[^\s)]+\/c\/[^\s)]+/);
 		const mrUrl = extractUrl(text, /https?:\/\/[^\s)]+\/merge_requests\/\d+/);
-		const ciPassed = /\b(ci|pipeline|check)\b[^\n]*\b(pass|passed|success|green)\b/i.test(text);
-		const ciFailed = /\b(ci|pipeline|check)\b[^\n]*\b(fail|failed|red)\b/i.test(text);
-		const ciStatus = ciPassed ? 'passed' : ciFailed ? 'failed' : undefined;
-		const success = !error && !ciFailed;
+		const ciStatus = parseCiStatus(text);
+		const success = !error && ciStatus !== 'failed';
 		this._log(`finalized ${work.id}: ${success ? 'ok' : 'failed'}`);
 		return {
 			success,
@@ -292,7 +311,7 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 			patchUrl,
 			mrUrl,
 			ciStatus,
-			error: error || (ciFailed ? 'CI failed' : undefined),
+			error: error || (ciStatus === 'failed' ? 'CI failed' : undefined),
 		};
 	}
 

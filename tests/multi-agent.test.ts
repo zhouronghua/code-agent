@@ -37,7 +37,20 @@ import {
 	buildReviewPrompt,
 	buildFinalizePrompt,
 	extractUrl,
+	parseCiStatus,
 } from '../vs-core/node-runtime/multiAgentRunner';
+import {
+	stripAnsi,
+	displayWidth,
+	truncateToWidth,
+	padToWidth,
+	wrapToWidth,
+	computeGrid,
+	renderScreen,
+	formatStatusBar,
+	ITuiState,
+} from 'vs/workbench/contrib/agent/common/agentMultiAgentTui';
+import { MultiAgentTui } from '../vs-core/node-runtime/multiAgentTui';
 
 let passed = 0;
 let failed = 0;
@@ -436,6 +449,159 @@ console.log('\n[5] prompt builders');
 		'https://gitee.enflame.cn/sw/caps/merge_requests/77', 'gitee MR URL extracted');
 
 	await env.dispose();
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 6. CI status parsing (monitor CI until pass)
+// ---------------------------------------------------------------------------
+
+console.log('\n[6] parseCiStatus');
+{
+	eq(parseCiStatus('MR created; CI passed'), 'passed', 'CI passed');
+	eq(parseCiStatus('CI: success'), 'passed', 'CI success');
+	eq(parseCiStatus('pipeline is green'), 'passed', 'pipeline green');
+	eq(parseCiStatus('CI failed'), 'failed', 'CI failed');
+	eq(parseCiStatus('check failed on gcu500'), 'failed', 'check failed');
+	eq(parseCiStatus('CI failed first, then passed after retry'), 'passed', 'last status wins');
+	eq(parseCiStatus('CI passed, then a later check failed'), 'failed', 'last status wins (failure)');
+	eq(parseCiStatus('MR created, no CI yet'), undefined, 'no status word → undefined');
+	eq(parseCiStatus('done'), undefined, 'no CI mention → undefined');
+}
+
+// ---------------------------------------------------------------------------
+// 7. Split-screen TUI (one pane per agent + bottom status bar)
+// ---------------------------------------------------------------------------
+
+console.log('\n[7] TUI layout');
+{
+	eq(JSON.stringify(computeGrid(3, 120)), JSON.stringify({ cols: 3, rows: 1 }), '3 agents on a wide terminal → 3 columns');
+	eq(JSON.stringify(computeGrid(3, 80)), JSON.stringify({ cols: 1, rows: 3 }), '3 agents on a narrow terminal → 3 rows');
+	eq(JSON.stringify(computeGrid(1, 80)), JSON.stringify({ cols: 1, rows: 1 }), '1 agent → single pane');
+
+	eq(displayWidth('abc'), 3, 'ascii width');
+	eq(displayWidth('中文'), 4, 'CJK width counts as 2 per char');
+	eq(stripAnsi('\x1b[31mred\x1b[0m'), 'red', 'ANSI stripped');
+	eq(truncateToWidth('abcdef', 4), 'abc…', 'truncate appends ellipsis');
+	eq(padToWidth('ab', 5), 'ab   ', 'pad to width');
+	eq(JSON.stringify(wrapToWidth('abcdef', 3)), JSON.stringify(['abc', 'def']), 'hard wrap');
+
+	const state: ITuiState = {
+		title: 'Multi-Agent Workflow',
+		round: 1,
+		worksTotal: 3,
+		worksDone: 1,
+		approved: 1,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		agents: [
+			{ index: 0, name: 'agent-1', status: 'WORKING w1', lines: ['line a', 'line b'] },
+			{ index: 1, name: 'agent-2', status: 'REVIEWING w1', lines: ['reviewing w1'] },
+			{ index: 2, name: 'agent-3', status: 'IDLE', lines: [] },
+		],
+	};
+
+	const bar = formatStatusBar(state, 200);
+	ok(bar.includes('cwd: /work/repo'), 'status bar shows working path');
+	ok(bar.includes('root: /work/repo/.multi-agent'), 'status bar shows isolation root');
+	ok(bar.includes('agent-1: WORKING w1'), 'status bar shows agent-1 status');
+	ok(bar.includes('agent-2: REVIEWING w1'), 'status bar shows agent-2 status');
+	ok(bar.includes('agent-3: IDLE'), 'status bar shows agent-3 status');
+	ok(bar.includes('approved 1/3'), 'status bar shows progress');
+
+	const screen = renderScreen(state, 120, 30);
+	const plain = stripAnsi(screen);
+	ok(plain.includes('agent-1 [WORKING w1]'), 'pane title shows agent-1 status');
+	ok(plain.includes('agent-2 [REVIEWING w1]'), 'pane title shows agent-2 status');
+	ok(plain.includes('agent-3 [IDLE]'), 'pane title shows agent-3 status');
+	ok(plain.includes('line a'), 'agent-1 log line rendered in its pane');
+	ok(plain.includes('reviewing w1'), 'agent-2 log line rendered in its pane');
+	ok(plain.includes('cwd: /work/repo'), 'status bar rendered at the bottom');
+	ok(screen.startsWith('\x1b[H'), 'render starts at the home cursor');
+
+	const rows = screen.split('\r\n');
+	eq(rows.length, 30, 'renders exactly `rows` lines');
+	ok(rows.every(r => displayWidth(r.replace(/\x1b\[K$/, '')) === 120), 'every line is exactly `cols` wide');
+
+	// Narrow terminal stacks the panes vertically.
+	const narrow = stripAnsi(renderScreen(state, 80, 30));
+	ok(narrow.includes('agent-1 [WORKING w1]') && narrow.includes('agent-3 [IDLE]'), 'narrow layout still shows all panes');
+}
+
+console.log('\n[7b] MultiAgentTui controller');
+{
+	class FakeStream {
+		isTTY = true;
+		columns = 120;
+		rows = 30;
+		output = '';
+		private _handlers = new Map<string, Array<() => void>>();
+		write(s: string): boolean { this.output += s; return true; }
+		on(ev: string, fn: () => void): void {
+			const list = this._handlers.get(ev) || [];
+			list.push(fn);
+			this._handlers.set(ev, list);
+		}
+		off(ev: string, fn: () => void): void {
+			const list = this._handlers.get(ev) || [];
+			this._handlers.set(ev, list.filter(f => f !== fn));
+		}
+	}
+
+	// TTY: split-screen active, alternate screen entered/exited.
+	const stream = new FakeStream();
+	const tui = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 2,
+		out: stream as any,
+	});
+	ok(tui.enabled, 'TUI enabled on a TTY');
+	tui.start();
+	ok(stream.output.includes('\x1b[?1049h'), 'enters alternate screen');
+	ok(stream.output.includes('\x1b[?25l'), 'hides cursor');
+	tui.setStatus(0, 'WORKING w1');
+	tui.log(0, 'hello from agent-1');
+	tui.setRound(1);
+	tui.setProgress(1, 1);
+	eq(tui.state.agents[0].status, 'WORKING w1', 'status updated');
+	ok(tui.state.agents[0].lines.includes('hello from agent-1'), 'log line stored in agent-1 pane');
+	eq(tui.state.agents[1].lines.length, 0, 'agent-2 pane untouched');
+	tui.stop();
+	ok(stream.output.includes('\x1b[?25h'), 'restores cursor');
+	ok(stream.output.includes('\x1b[?1049l'), 'leaves alternate screen');
+
+	// Non-TTY: falls back to plain logging.
+	const fallback: Array<{ slot: number; name: string; line: string }> = [];
+	const plainTui = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 1,
+		out: { isTTY: false, write: () => true } as any,
+		fallbackLog: (slot, name, line) => fallback.push({ slot, name, line }),
+	});
+	ok(!plainTui.enabled, 'TUI disabled when stdout is not a TTY');
+	plainTui.log(1, 'plain line');
+	eq(fallback.length, 1, 'fallback logger called');
+	eq(fallback[0].name, 'agent-2', 'fallback carries the agent name');
+	eq(fallback[0].line, 'plain line', 'fallback carries the line');
+}
+
+console.log('\n[7c] orchestrator emits review-start / finalize-start');
+{
+	const root = tmpRoot('events');
+	const events: any[] = [];
+	const { orchestrator } = makeOrchestrator(root, {}, { onEvent: e => events.push(e) });
+	await orchestrator.run([work('w1')]);
+	const types = events.map(e => e.type);
+	ok(types.includes('review-start'), 'review-start emitted');
+	ok(types.includes('finalize-start'), 'finalize-start emitted');
+	const rs = events.find(e => e.type === 'review-start');
+	eq(rs.reviewers.sort().join(','), '1,2', 'review-start names the two reviewers');
 	fs.rmSync(root, { recursive: true, force: true });
 }
 

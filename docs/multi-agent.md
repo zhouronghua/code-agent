@@ -99,6 +99,30 @@ Isolation modes:
 - `container`: `docker run -d --name … -v <workspace>:/workspace -w /workspace <image> sleep infinity`;
   commands run through `docker exec` with the isolation env forwarded.
 
+## Split-screen UI
+
+On a TTY the CLI switches to an alternate screen and splits the terminal into
+**one pane per agent**, so each agent's output is printed separately. A status
+bar at the bottom always shows the overall information:
+
+```
+ Multi-Agent Workflow | round 1 | works 1/3 | approved 1
+┌─ agent-1 [WORKING w1] ─────┐┌─ agent-2 [REVIEWING w1] ───┐┌─ agent-3 [IDLE] ───────────┐
+│ ▶ working on w1            ││ reviewing w1 (round 1)     ││ --- round 1: w1, w2, w3 ---│
+│ ...                        ││ review w1 → +1: ok         ││                            │
+└────────────────────────────┘└────────────────────────────┘└────────────────────────────┘
+──────────────────────────────────────────────────────────────────────────────────────────
+cwd: /work/repo | root: /work/repo/.multi-agent | agent-1: WORKING w1 | agent-2: REVIEWING w1 | agent-3: IDLE | approved 1/3
+```
+
+- Wide terminals (≥ 100 cols) show the 3 panes side by side; narrower ones stack
+  them vertically.
+- The status bar shows the working path (`cwd`), the isolation root, every
+  agent's current status (`IDLE` / `WORKING` / `REVIEWING` / `REVISED` /
+  `FINALIZING` / `DONE` / `REJECTED` / `FAILED`) and the approved count.
+- When stdout is not a TTY (piped / CI) or `--no-tui` is passed, the same events
+  are printed as plain line logs instead.
+
 ## Configuration (`config.yaml`)
 
 ```yaml
@@ -154,6 +178,8 @@ Exit code is `0` when every work is `approved`, `1` otherwise.
 | File | Role |
 |---|---|
 | `src/vs/workbench/contrib/agent/common/agentMultiAgent.ts` | Isolation env, verdict parser, 3-slot orchestrator (pure, unit-testable) |
+| `src/vs/workbench/contrib/agent/common/agentMultiAgentTui.ts` | Pure split-screen layout: panes, status bar, width-aware text |
 | `vs-core/node-runtime/multiAgentRunner.ts` | Real `AgentLoop` slot runner: work / review / finalize prompts |
+| `vs-core/node-runtime/multiAgentTui.ts` | Live TUI controller (alternate screen, resize, throttled redraw) |
 | `vs-core/node-runtime/main.ts` | `--multi-agent` CLI flags + `runMultiAgentMode` |
-| `tests/multi-agent.test.ts` | Isolation, verdict parsing, voting/revision/rounds, prompt contracts |
+| `tests/multi-agent.test.ts` | Isolation, verdict parsing, voting/revision/rounds, prompts, TUI layout |

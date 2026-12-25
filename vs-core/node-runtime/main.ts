@@ -104,6 +104,7 @@ import {
 	IMultiAgentResult,
 } from '../../src/vs/workbench/contrib/agent/common/agentMultiAgent';
 import { AgentLoopSlotRunner } from './multiAgentRunner';
+import { MultiAgentTui } from './multiAgentTui';
 
 const C = {
 	reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
@@ -750,6 +751,8 @@ interface CLIOptions {
 	libraryPaths?: string;
 	/** --isolation-env <K=V,K=V>: extra env vars applied to every agent env. */
 	isolationEnv?: string;
+	/** --no-tui: disable the split-screen multi-agent UI (plain line logs). */
+	noTui?: boolean;
 }
 
 function parseArgs(): CLIOptions {
@@ -846,6 +849,9 @@ function parseArgs(): CLIOptions {
 			case '--isolation-env':
 				i++;
 				opts.isolationEnv = args[i];
+				break;
+			case '--no-tui':
+				opts.noTui = true;
 				break;
 			case '--profiles':
 				opts.showProfiles = true;
@@ -999,6 +1005,7 @@ Options:
   --preload-libs <a,b>        Shared libraries to LD_PRELOAD in every agent env
   --library-paths <a,b>       Extra LD_LIBRARY_PATH entries for every agent env
   --isolation-env <K=V,K=V>   Extra env vars applied to every agent env
+  --no-tui                    Disable the split-screen multi-agent UI
   --profile <name>            Use a specific config profile
   --profiles                  List available config profiles
   --skills                    List loaded skills
@@ -1510,44 +1517,93 @@ function buildIsolationSpec(opts: CLIOptions, ma: ResolvedConfig['multiAgent'], 
 	};
 }
 
-function renderMultiAgentEvent(event: IMultiAgentEvent): void {
-	switch (event.type) {
-		case 'slots-ready':
-			for (const s of event.slots) {
-				log(C.dim, 'MULTI', `${s.name} workspace=${s.workspaceDir}`);
+/**
+ * Route orchestrator events to the split-screen TUI (or plain logs when the
+ * TUI is disabled / stdout is not a TTY). Tracks cumulative progress for the
+ * status bar.
+ */
+function createMultiAgentRenderer(tui: MultiAgentTui): (event: IMultiAgentEvent) => void {
+	let done = 0;
+	let approved = 0;
+	return (event: IMultiAgentEvent) => {
+		const plain = !tui.enabled;
+		switch (event.type) {
+			case 'slots-ready':
+				for (const s of event.slots) {
+					tui.log(s.index, `workspace: ${s.workspaceDir}`);
+					if (plain) log(C.dim, 'MULTI', `${s.name} workspace=${s.workspaceDir}`);
+				}
+				break;
+			case 'round-start':
+				tui.setRound(event.round);
+				for (let i = 0; i < tui.state.agents.length; i++) {
+					tui.setStatus(i, 'IDLE');
+					tui.log(i, `--- round ${event.round}: ${event.workIds.join(', ')} ---`);
+				}
+				if (plain) console.log(`\n${C.bold}--- Round ${event.round} ---${C.reset} works: ${event.workIds.join(', ')}`);
+				break;
+			case 'work-start':
+				tui.setStatus(event.slot, `WORKING ${event.workId}`);
+				tui.log(event.slot, `▶ working on ${event.workId}`);
+				if (plain) log(C.cyan, event.agent.toUpperCase(), `working on ${event.workId}`);
+				break;
+			case 'work-done':
+				tui.log(event.slot, `${event.success ? '✓' : '✗'} ${event.success ? 'finished' : 'failed'} ${event.workId}`);
+				if (plain) log(event.success ? C.green : C.red, event.agent.toUpperCase(),
+					`${event.success ? 'finished' : 'failed'} ${event.workId}`);
+				break;
+			case 'review-start':
+				for (const slot of event.reviewers) {
+					tui.setStatus(slot, `REVIEWING ${event.workId}`);
+					tui.log(slot, `reviewing ${event.workId} (round ${event.round})`);
+				}
+				break;
+			case 'review': {
+				for (const v of event.verdicts) {
+					tui.log(v.reviewerSlot, `review ${event.workId} → ${v.vote > 0 ? '+1' : '-1'}: ${v.reason}`);
+					tui.setStatus(v.reviewerSlot, `REVIEWED ${event.workId} ${v.vote > 0 ? '+1' : '-1'}`);
+				}
+				if (plain) {
+					const votes = event.verdicts.map(v => `${v.reviewerName}:${v.vote > 0 ? '+1' : '-1'}`).join(' ');
+					log(C.magenta, 'REVIEW', `${event.workId} round ${event.round} → ${votes}`);
+					for (const v of event.verdicts) {
+						if (v.vote === -1) console.log(`${C.dim}    ${v.reviewerName} -1: ${v.reason}${C.reset}`);
+					}
+				}
+				break;
 			}
-			break;
-		case 'round-start':
-			console.log(`\n${C.bold}--- Round ${event.round} ---${C.reset} works: ${event.workIds.join(', ')}`);
-			break;
-		case 'work-start':
-			log(C.cyan, event.agent.toUpperCase(), `working on ${event.workId}`);
-			break;
-		case 'work-done':
-			log(event.success ? C.green : C.red, event.agent.toUpperCase(),
-				`${event.success ? 'finished' : 'failed'} ${event.workId}`);
-			break;
-		case 'review': {
-			const votes = event.verdicts.map(v => `${v.reviewerName}:${v.vote > 0 ? '+1' : '-1'}`).join(' ');
-			log(C.magenta, 'REVIEW', `${event.workId} round ${event.round} → ${votes}`);
-			for (const v of event.verdicts) {
-				if (v.vote === -1) console.log(`${C.dim}    ${v.reviewerName} -1: ${v.reason}${C.reset}`);
+			case 'revise':
+				tui.setStatus(event.slot, `REVISING ${event.workId}`);
+				tui.log(event.slot, `↻ revising ${event.workId} after -1 feedback:\n${event.feedback}`);
+				if (plain) log(C.yellow, 'REVISE', `${event.agent} revising ${event.workId} after -1 feedback`);
+				break;
+			case 'finalize-start':
+				tui.setStatus(event.slot, `FINALIZING ${event.workId}`);
+				tui.log(event.slot, `finalizing ${event.workId}`);
+				break;
+			case 'finalize': {
+				const line = `finalize ${event.workId} → ${event.result.success ? 'ok' : 'failed'}`
+					+ (event.result.patchUrl ? ` patch=${event.result.patchUrl}` : '')
+					+ (event.result.mrUrl ? ` mr=${event.result.mrUrl}` : '')
+					+ (event.result.ciStatus ? ` ci=${event.result.ciStatus}` : '');
+				tui.setStatus(event.slot, event.result.success ? `DONE ${event.workId}` : `FAILED ${event.workId}`);
+				tui.log(event.slot, line);
+				if (plain) log(event.result.success ? C.green : C.red, 'FINALIZE', line);
+				break;
 			}
-			break;
+			case 'round-end': {
+				done += event.results.length;
+				approved += event.results.filter(r => r.status === 'approved').length;
+				tui.setProgress(done, approved);
+				for (const r of event.results) {
+					const status = r.status === 'approved' ? `DONE ${r.work.id}`
+						: r.status === 'rejected' ? `REJECTED ${r.work.id}` : `FAILED ${r.work.id}`;
+					tui.setStatus(r.workerSlot, status);
+				}
+				break;
+			}
 		}
-		case 'revise':
-			log(C.yellow, 'REVISE', `${event.agent} revising ${event.workId} after -1 feedback`);
-			break;
-		case 'finalize':
-			log(event.result.success ? C.green : C.red, 'FINALIZE',
-				`${event.workId} → ${event.result.success ? 'ok' : 'failed'}`
-				+ (event.result.patchUrl ? ` patch=${event.result.patchUrl}` : '')
-				+ (event.result.mrUrl ? ` mr=${event.result.mrUrl}` : '')
-				+ (event.result.ciStatus ? ` ci=${event.result.ciStatus}` : ''));
-			break;
-		case 'round-end':
-			break;
-	}
+	};
 }
 
 function printMultiAgentResult(result: IMultiAgentResult): void {
@@ -1576,11 +1632,25 @@ async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, ski
 	const { config, llmProvider } = await createServices(resolved, opts.memory, opts);
 	const startedAt = Date.now();
 
-	console.log(`\n${C.bold}${C.magenta}=== Multi-Agent Workflow ===${C.reset}`);
-	console.log(`${C.dim}${works.length} work item(s) | ${ma.agents} isolated slots | `
-		+ `isolation=${isolation.mode} root=${isolation.rootDir}${C.reset}`);
-	console.log(`${C.dim}Review: the other two agents must both vote +1; a -1 reason is fed back `
-		+ `for revision (max ${opts.maxReviewRounds || ma.maxReviewRounds} rounds)${C.reset}\n`);
+	// Split-screen UI: one pane per agent + a bottom status bar (working path,
+	// isolation root, per-agent status, progress). Falls back to plain logs when
+	// stdout is not a TTY or --no-tui is passed.
+	const tui = new MultiAgentTui({
+		enabled: !opts.noTui,
+		agentCount: ma.agents,
+		cwd: process.cwd(),
+		isolationRoot: isolation.rootDir,
+		worksTotal: works.length,
+		fallbackLog: (_slotIndex, agentName, line) => log(C.cyan, agentName.toUpperCase(), line),
+	});
+
+	if (!tui.enabled) {
+		console.log(`\n${C.bold}${C.magenta}=== Multi-Agent Workflow ===${C.reset}`);
+		console.log(`${C.dim}${works.length} work item(s) | ${ma.agents} isolated slots | `
+			+ `isolation=${isolation.mode} root=${isolation.rootDir}${C.reset}`);
+		console.log(`${C.dim}Review: the other two agents must both vote +1; a -1 reason is fed back `
+			+ `for revision (max ${opts.maxReviewRounds || ma.maxReviewRounds} rounds)${C.reset}\n`);
+	}
 
 	const extraSystemPrompt = buildSkillsContext(skillsLoader, opts.useSkill, undefined) || undefined;
 	const orchestrator = new MultiAgentOrchestrator({
@@ -1591,12 +1661,13 @@ async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, ski
 			config,
 			provider: llmProvider,
 			extraSystemPrompt,
-			onLog: (agent, message) => log(C.cyan, agent.toUpperCase(), message),
+			onLog: (slotIndex, _agentName, message) => tui.log(slotIndex, message),
 		}),
-		onEvent: renderMultiAgentEvent,
+		onEvent: createMultiAgentRenderer(tui),
 	});
 
-	const result = await orchestrator.run(works);
+	tui.start();
+	const result = await orchestrator.run(works).finally(() => tui.stop());
 	printMultiAgentResult(result);
 
 	if (opts.batchResult) {

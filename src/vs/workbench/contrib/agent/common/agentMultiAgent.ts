@@ -446,8 +446,10 @@ export type IMultiAgentEvent =
 	| { type: 'round-start'; round: number; workIds: string[] }
 	| { type: 'work-start'; round: number; workId: string; slot: number; agent: string }
 	| { type: 'work-done'; round: number; workId: string; slot: number; agent: string; success: boolean }
+	| { type: 'review-start'; round: number; workId: string; reviewers: number[] }
 	| { type: 'review'; round: number; workId: string; verdicts: IReviewVerdict[] }
 	| { type: 'revise'; round: number; workId: string; slot: number; agent: string; feedback: string }
+	| { type: 'finalize-start'; workId: string; slot: number; agent: string }
 	| { type: 'finalize'; workId: string; slot: number; agent: string; result: IFinalizeResult }
 	| { type: 'round-end'; round: number; results: IWorkResult[] };
 
@@ -593,6 +595,10 @@ export class MultiAgentOrchestrator {
 
 		while (rounds < this._maxReviewRounds) {
 			rounds++;
+			this._emit({
+				type: 'review-start', round: rounds, workId: work.id,
+				reviewers: reviewers.map(r => r.index),
+			});
 			const roundVerdicts = await Promise.all(reviewers.map(async reviewer => {
 				try {
 					const decision = await locks[reviewer.index].run(() => reviewer.runner.review(work, output));
@@ -654,6 +660,7 @@ export class MultiAgentOrchestrator {
 		}
 
 		// Two +1s: the worker may now finalize (Gerrit patch / Gitee MR + CI).
+		this._emit({ type: 'finalize-start', workId: work.id, slot: worker.index, agent: worker.name });
 		let finalize: IFinalizeResult;
 		try {
 			finalize = await locks[worker.index].run(() => worker.runner.finalize(work, output));
