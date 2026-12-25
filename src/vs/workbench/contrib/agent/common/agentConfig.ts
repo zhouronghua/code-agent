@@ -133,6 +133,38 @@ interface ConfigFile {
 		fallback_probe_interval_s?: number;
 		scenarios?: Record<string, string>;
 	};
+	multi_agent?: {
+		enabled?: boolean;
+		agents?: number;
+		max_review_rounds?: number;
+		isolation?: {
+			mode?: string;
+			root_dir?: string;
+			container_image?: string;
+			python_path?: string;
+			preload_libs?: string[];
+			library_paths?: string[];
+			env?: Record<string, string>;
+		};
+	};
+}
+
+/** Resolved multi-agent workflow configuration (config.yaml `multi_agent:`). */
+export interface MultiAgentConfig {
+	enabled: boolean;
+	/** Number of isolated agent slots (default 3). */
+	agents: number;
+	/** Max review rounds per work before it is marked rejected (default 3). */
+	maxReviewRounds: number;
+	isolation: {
+		mode: 'worktree' | 'copy' | 'dir' | 'container';
+		rootDir: string;
+		containerImage?: string;
+		pythonPath?: string;
+		preloadLibs: string[];
+		libraryPaths: string[];
+		env: Record<string, string>;
+	};
 }
 
 // CodeBuddy-compatible models.json entry
@@ -177,6 +209,8 @@ function parseYaml(text: string): ConfigFile {
 	let listKey = '';
 	let inRoutingScenarios = false;
 	let inMcpTools = false;
+	let inMultiAgentIsolation = false;
+	let multiAgentListKey = '';
 
 	for (const line of lines) {
 		const trimmed = line.trimEnd();
@@ -191,6 +225,7 @@ function parseYaml(text: string): ConfigFile {
 			if (currentSection === 'profiles') result.profiles = result.profiles || {};
 			if (currentSection === 'agent') result.agent = result.agent || {};
 			if (currentSection === 'model_routing') result.model_routing = result.model_routing || {};
+			if (currentSection === 'multi_agent') result.multi_agent = result.multi_agent || {};
 			continue;
 		}
 
@@ -261,6 +296,65 @@ function parseYaml(text: string): ConfigFile {
 				const val = rest.join(':').trim();
 				if (result.model_routing.scenarios) {
 					result.model_routing.scenarios[key.trim()] = val;
+				}
+				continue;
+			}
+		}
+
+		if (currentSection === 'multi_agent') {
+			if (!result.multi_agent) result.multi_agent = {};
+			if (indent === 2 && trimmed.endsWith(':')) {
+				const subKey = trimmed.slice(0, -1).trim();
+				inMultiAgentIsolation = subKey === 'isolation';
+				if (inMultiAgentIsolation) result.multi_agent.isolation = result.multi_agent.isolation || {};
+				continue;
+			}
+			if (indent === 2) {
+				const [key, ...rest] = trimmed.split(':');
+				const val = rest.join(':').trim();
+				const k = key.trim();
+				if (k === 'enabled') result.multi_agent.enabled = val === 'true' || val === '1' || val === 'yes';
+				else if (k === 'agents') result.multi_agent.agents = parseInt(val, 10);
+				else if (k === 'max_review_rounds') result.multi_agent.max_review_rounds = parseInt(val, 10);
+				continue;
+			}
+			if (indent === 4 && inMultiAgentIsolation) {
+				const iso = result.multi_agent.isolation!;
+				if (trimmed.endsWith(':')) {
+					const subKey = trimmed.slice(0, -1).trim();
+					multiAgentListKey = subKey;
+					if (subKey === 'preload_libs') iso.preload_libs = iso.preload_libs || [];
+					else if (subKey === 'library_paths') iso.library_paths = iso.library_paths || [];
+					else if (subKey === 'env') iso.env = iso.env || {};
+					continue;
+				}
+				const [key, ...rest] = trimmed.split(':');
+				const val = rest.join(':').trim();
+				const k = key.trim();
+				if (k === 'mode') iso.mode = val;
+				else if (k === 'root_dir') iso.root_dir = val;
+				else if (k === 'container_image') iso.container_image = val;
+				else if (k === 'python_path') iso.python_path = val;
+				continue;
+			}
+			if (indent === 6 && inMultiAgentIsolation) {
+				const iso = result.multi_agent.isolation!;
+				if (trimmed.trimStart().startsWith('- ')) {
+					const val = trimmed.trimStart().slice(2).trim();
+					if (multiAgentListKey === 'preload_libs') {
+						if (!iso.preload_libs) iso.preload_libs = [];
+						iso.preload_libs.push(val);
+					} else if (multiAgentListKey === 'library_paths') {
+						if (!iso.library_paths) iso.library_paths = [];
+						iso.library_paths.push(val);
+					}
+					continue;
+				}
+				if (multiAgentListKey === 'env') {
+					const [key, ...rest] = trimmed.split(':');
+					const val = rest.join(':').trim();
+					if (!iso.env) iso.env = {};
+					iso.env[key.trim()] = val;
 				}
 				continue;
 			}
@@ -475,6 +569,8 @@ export interface ResolvedConfig {
 	profiles: Record<string, IAgentConfig>;
 	/** Scenario → model routing configuration. */
 	modelRouting: ModelRoutingConfig;
+	/** Multi-agent workflow configuration (config.yaml `multi_agent:`). */
+	multiAgent: MultiAgentConfig;
 	/**
 	 * Whether the profile was explicitly pinned on the command line (--profile).
 	 * Only then is model routing disabled, so the agent never switches to another
@@ -691,6 +787,29 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		scenarios: fileConfig.model_routing?.scenarios || {},
 	};
 
+	// Multi-agent workflow: 3 isolated slots, review by the other two, finalize
+	// on 2x +1. Defaults keep the feature off until `--multi-agent` or
+	// `multi_agent.enabled: true` turns it on.
+	const ma = fileConfig.multi_agent;
+	const maIso = ma?.isolation;
+	const maMode = maIso?.mode;
+	const multiAgent: MultiAgentConfig = {
+		enabled: ma?.enabled === true,
+		agents: typeof ma?.agents === 'number' && ma.agents > 0 ? ma.agents : 3,
+		maxReviewRounds: typeof ma?.max_review_rounds === 'number' && ma.max_review_rounds > 0
+			? ma.max_review_rounds : 3,
+		isolation: {
+			mode: maMode === 'copy' || maMode === 'dir' || maMode === 'container' || maMode === 'worktree'
+				? maMode : 'worktree',
+			rootDir: maIso?.root_dir || '.multi-agent',
+			containerImage: maIso?.container_image,
+			pythonPath: maIso?.python_path,
+			preloadLibs: maIso?.preload_libs || [],
+			libraryPaths: maIso?.library_paths || [],
+			env: maIso?.env || {},
+		},
+	};
+
 	return {
 		agentConfig,
 		skillsDirs,
@@ -702,6 +821,7 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		mcpServers,
 		profiles,
 		modelRouting,
+		multiAgent,
 		profileExplicit,
 	};
 }

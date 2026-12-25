@@ -96,6 +96,14 @@ import { formatTodoList } from '../../src/vs/workbench/contrib/agent/common/tool
 import { NodeFileService } from './nodeFileService';
 import { NodeSearchService } from './nodeSearchService';
 import { NodeTerminalService } from './nodeTerminalService';
+import {
+	MultiAgentOrchestrator,
+	IIsolationSpec,
+	IWorkItem,
+	IMultiAgentEvent,
+	IMultiAgentResult,
+} from '../../src/vs/workbench/contrib/agent/common/agentMultiAgent';
+import { AgentLoopSlotRunner } from './multiAgentRunner';
 
 const C = {
 	reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
@@ -721,6 +729,27 @@ interface CLIOptions {
 	tracing?: 'on' | 'off';
 	/** --self-scan [days]: print the self-evolution run evidence and exit. */
 	selfScan?: number;
+	// ---- multi-agent workflow (3 isolated slots + 2-reviewer voting) ----
+	/** --multi-agent: run the work items through the 3-slot review workflow. */
+	multiAgent?: boolean;
+	/** --works-file <json>: JSON array of work items (id/title/description/target/repo/branch). */
+	worksFile?: string;
+	/** --isolation <worktree|copy|dir|container>: per-agent workspace isolation mode. */
+	isolation?: string;
+	/** --isolation-root <dir>: root directory holding one workspace per agent slot. */
+	isolationRoot?: string;
+	/** --container-image <image>: image used when --isolation container. */
+	containerImage?: string;
+	/** --max-review-rounds <n>: review/revision rounds before a work is rejected. */
+	maxReviewRounds?: number;
+	/** --python-path <dir>: virtualenv root injected into every agent env. */
+	pythonPath?: string;
+	/** --preload-libs <a,b>: shared libraries to LD_PRELOAD in every agent env. */
+	preloadLibs?: string;
+	/** --library-paths <a,b>: extra LD_LIBRARY_PATH entries for every agent env. */
+	libraryPaths?: string;
+	/** --isolation-env <K=V,K=V>: extra env vars applied to every agent env. */
+	isolationEnv?: string;
 }
 
 function parseArgs(): CLIOptions {
@@ -779,6 +808,45 @@ function parseArgs(): CLIOptions {
 				else opts.selfScan = 0;   // 0 = use the configured window
 				break;
 			}
+			case '--multi-agent':
+				opts.multiAgent = true;
+				break;
+			case '--works-file':
+				i++;
+				opts.worksFile = args[i];
+				break;
+			case '--isolation':
+				i++;
+				opts.isolation = args[i];
+				break;
+			case '--isolation-root':
+				i++;
+				opts.isolationRoot = args[i];
+				break;
+			case '--container-image':
+				i++;
+				opts.containerImage = args[i];
+				break;
+			case '--max-review-rounds':
+				i++;
+				opts.maxReviewRounds = parseInt(args[i], 10) || undefined;
+				break;
+			case '--python-path':
+				i++;
+				opts.pythonPath = args[i];
+				break;
+			case '--preload-libs':
+				i++;
+				opts.preloadLibs = args[i];
+				break;
+			case '--library-paths':
+				i++;
+				opts.libraryPaths = args[i];
+				break;
+			case '--isolation-env':
+				i++;
+				opts.isolationEnv = args[i];
+				break;
 			case '--profiles':
 				opts.showProfiles = true;
 				break;
@@ -918,6 +986,19 @@ Options:
   --mode <agent|plan|ask>     Set agent mode (default: agent)
   --stream                    Enable streaming output
   --parallel "t1" "t2"        Run multiple tasks in parallel
+  --multi-agent "w1" "w2"     Run work items through 3 isolated agents; the
+                              other two review each work and must both vote +1
+                              before it is finalized (Gerrit patch / Gitee MR
+                              + CI). A -1 reason is fed back for revision.
+  --works-file <json>         JSON array of work items for --multi-agent
+  --isolation <mode>          Per-agent isolation: worktree|copy|dir|container
+  --isolation-root <dir>      Root dir for per-agent workspaces (default .multi-agent)
+  --container-image <image>   Image used when --isolation container
+  --max-review-rounds <n>     Review/revision rounds before a work is rejected
+  --python-path <dir>         Virtualenv root injected into every agent env
+  --preload-libs <a,b>        Shared libraries to LD_PRELOAD in every agent env
+  --library-paths <a,b>       Extra LD_LIBRARY_PATH entries for every agent env
+  --isolation-env <K=V,K=V>   Extra env vars applied to every agent env
   --profile <name>            Use a specific config profile
   --profiles                  List available config profiles
   --skills                    List loaded skills
@@ -1367,6 +1448,181 @@ async function runParallelMode(tasks: string[], resolved: ResolvedConfig, memory
 	}
 
 	manager.dispose();
+}
+
+// ---------------------------------------------------------------------------
+// Multi-agent workflow mode (--multi-agent)
+// ---------------------------------------------------------------------------
+
+/** Load work items from --works-file (JSON array) or the positional tasks. */
+function loadWorkItems(opts: CLIOptions): IWorkItem[] {
+	if (opts.worksFile) {
+		try {
+			const raw = fs.readFileSync(opts.worksFile, 'utf-8');
+			const parsed = JSON.parse(raw);
+			const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.works) ? parsed.works : []);
+			return list.map((w: any, i: number) => ({
+				id: String(w.id || `work-${i + 1}`),
+				title: String(w.title || w.id || `Work ${i + 1}`),
+				description: String(w.description || w.task || w.title || ''),
+				target: w.target === 'gerrit' || w.target === 'gitee' ? w.target : 'none',
+				repo: w.repo ? String(w.repo) : undefined,
+				branch: w.branch ? String(w.branch) : undefined,
+				metadata: w.metadata,
+			}));
+		} catch (err) {
+			console.error(`${C.red}[MULTI]${C.reset} failed to read --works-file ${opts.worksFile}: ${(err as Error).message}`);
+			return [];
+		}
+	}
+	return opts.tasks
+		.map(t => expandInputAttachments(t))
+		.filter(r => !r.suppressed && r.prompt.trim().length > 0)
+		.map((r, i) => ({
+			id: `work-${i + 1}`,
+			title: r.prompt.split('\n')[0].slice(0, 80),
+			description: r.prompt,
+			target: 'none' as const,
+		}));
+}
+
+/** Merge CLI isolation flags over config.yaml `multi_agent.isolation`. */
+function buildIsolationSpec(opts: CLIOptions, ma: ResolvedConfig['multiAgent'], cwd: string): IIsolationSpec {
+	const mode = (opts.isolation || ma.isolation.mode) as IIsolationSpec['mode'];
+	const rootDir = nodePath.resolve(cwd, opts.isolationRoot || ma.isolation.rootDir);
+	const env: Record<string, string> = { ...ma.isolation.env };
+	if (opts.isolationEnv) {
+		for (const pair of opts.isolationEnv.split(',')) {
+			const idx = pair.indexOf('=');
+			if (idx > 0) env[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
+		}
+	}
+	const splitList = (v?: string) => (v ? v.split(',').map(s => s.trim()).filter(Boolean) : []);
+	return {
+		mode,
+		baseDir: cwd,
+		rootDir,
+		containerImage: opts.containerImage || ma.isolation.containerImage,
+		pythonPath: opts.pythonPath || ma.isolation.pythonPath,
+		preloadLibs: [...ma.isolation.preloadLibs, ...splitList(opts.preloadLibs)],
+		libraryPaths: [...ma.isolation.libraryPaths, ...splitList(opts.libraryPaths)],
+		env,
+	};
+}
+
+function renderMultiAgentEvent(event: IMultiAgentEvent): void {
+	switch (event.type) {
+		case 'slots-ready':
+			for (const s of event.slots) {
+				log(C.dim, 'MULTI', `${s.name} workspace=${s.workspaceDir}`);
+			}
+			break;
+		case 'round-start':
+			console.log(`\n${C.bold}--- Round ${event.round} ---${C.reset} works: ${event.workIds.join(', ')}`);
+			break;
+		case 'work-start':
+			log(C.cyan, event.agent.toUpperCase(), `working on ${event.workId}`);
+			break;
+		case 'work-done':
+			log(event.success ? C.green : C.red, event.agent.toUpperCase(),
+				`${event.success ? 'finished' : 'failed'} ${event.workId}`);
+			break;
+		case 'review': {
+			const votes = event.verdicts.map(v => `${v.reviewerName}:${v.vote > 0 ? '+1' : '-1'}`).join(' ');
+			log(C.magenta, 'REVIEW', `${event.workId} round ${event.round} → ${votes}`);
+			for (const v of event.verdicts) {
+				if (v.vote === -1) console.log(`${C.dim}    ${v.reviewerName} -1: ${v.reason}${C.reset}`);
+			}
+			break;
+		}
+		case 'revise':
+			log(C.yellow, 'REVISE', `${event.agent} revising ${event.workId} after -1 feedback`);
+			break;
+		case 'finalize':
+			log(event.result.success ? C.green : C.red, 'FINALIZE',
+				`${event.workId} → ${event.result.success ? 'ok' : 'failed'}`
+				+ (event.result.patchUrl ? ` patch=${event.result.patchUrl}` : '')
+				+ (event.result.mrUrl ? ` mr=${event.result.mrUrl}` : '')
+				+ (event.result.ciStatus ? ` ci=${event.result.ciStatus}` : ''));
+			break;
+		case 'round-end':
+			break;
+	}
+}
+
+function printMultiAgentResult(result: IMultiAgentResult): void {
+	console.log(`\n${C.bold}=== Multi-Agent Results ===${C.reset}`);
+	for (const r of result.results) {
+		const color = r.status === 'approved' ? C.green : r.status === 'rejected' ? C.yellow : C.red;
+		console.log(`  ${color}${r.status.toUpperCase()}${C.reset} ${r.work.id} `
+			+ `(worker=${r.workerName}, rounds=${r.rounds})`);
+		if (r.finalize?.patchUrl) console.log(`    ${C.dim}patch: ${r.finalize.patchUrl}${C.reset}`);
+		if (r.finalize?.mrUrl) console.log(`    ${C.dim}mr: ${r.finalize.mrUrl}${C.reset}`);
+		if (r.finalize?.ciStatus) console.log(`    ${C.dim}ci: ${r.finalize.ciStatus}${C.reset}`);
+		if (r.error) console.log(`    ${C.red}error: ${r.error}${C.reset}`);
+	}
+}
+
+async function runMultiAgentMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLoader: SkillsLoader) {
+	const works = loadWorkItems(opts);
+	if (works.length === 0) {
+		console.error(`${C.red}[MULTI]${C.reset} no work items: pass tasks or --works-file <json>`);
+		process.exitCode = 2;
+		return;
+	}
+
+	const ma = resolved.multiAgent;
+	const isolation = buildIsolationSpec(opts, ma, process.cwd());
+	const { config, llmProvider } = await createServices(resolved, opts.memory, opts);
+	const startedAt = Date.now();
+
+	console.log(`\n${C.bold}${C.magenta}=== Multi-Agent Workflow ===${C.reset}`);
+	console.log(`${C.dim}${works.length} work item(s) | ${ma.agents} isolated slots | `
+		+ `isolation=${isolation.mode} root=${isolation.rootDir}${C.reset}`);
+	console.log(`${C.dim}Review: the other two agents must both vote +1; a -1 reason is fed back `
+		+ `for revision (max ${opts.maxReviewRounds || ma.maxReviewRounds} rounds)${C.reset}\n`);
+
+	const extraSystemPrompt = buildSkillsContext(skillsLoader, opts.useSkill, undefined) || undefined;
+	const orchestrator = new MultiAgentOrchestrator({
+		agentCount: ma.agents,
+		maxReviewRounds: opts.maxReviewRounds || ma.maxReviewRounds,
+		isolation,
+		runnerFactory: (slot) => new AgentLoopSlotRunner(slot, {
+			config,
+			provider: llmProvider,
+			extraSystemPrompt,
+			onLog: (agent, message) => log(C.cyan, agent.toUpperCase(), message),
+		}),
+		onEvent: renderMultiAgentEvent,
+	});
+
+	const result = await orchestrator.run(works);
+	printMultiAgentResult(result);
+
+	if (opts.batchResult) {
+		writeJsonFile(opts.batchResult, {
+			mode: 'multi-agent',
+			startedAt: new Date(startedAt).toISOString(),
+			finishedAt: new Date().toISOString(),
+			durationMs: Date.now() - startedAt,
+			isolation: { mode: isolation.mode, rootDir: isolation.rootDir },
+			slots: result.slots,
+			results: result.results.map(r => ({
+				workId: r.work.id,
+				title: r.work.title,
+				status: r.status,
+				workerSlot: r.workerSlot,
+				workerName: r.workerName,
+				rounds: r.rounds,
+				verdicts: r.verdicts,
+				finalize: r.finalize,
+				error: r.error,
+			})),
+		});
+	}
+
+	const failed = result.results.filter(r => r.status !== 'approved');
+	process.exitCode = failed.length > 0 ? 1 : 0;
 }
 
 /**
@@ -1890,6 +2146,11 @@ async function main() {
 	// Resolved from LANGFUSE_* env vars / config.yaml `tracing:` / --tracing.
 	// Runs for every execution mode, but not for the info-only commands above.
 	await setupTracing(AGENT_VERSION, opts.tracing);
+
+	if (opts.multiAgent || (resolved.multiAgent.enabled && (opts.tasks.length > 0 || opts.worksFile))) {
+		await runMultiAgentMode(opts, resolved, skillsLoader);
+		return;
+	}
 
 	if (opts.parallel && opts.tasks.length > 1) {
 		await runParallelMode(opts.tasks, resolved, opts.memory, opts);

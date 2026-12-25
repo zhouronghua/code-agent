@@ -249,3 +249,36 @@ rules:
 #   capture: true            # auto-capture L0 after each task (default true)
 #   workspace_scope: strict  # strict | loose | off   (L0/L1 isolation, default strict)
 #   workspace_dir: ""        # optional absolute workspace dir override
+
+# Multi-agent workflow — 3 isolated agents work on independent work items in
+# rounds. Each worker's result is reviewed by the OTHER TWO agents; both must
+# vote +1 before the worker may finalize (Gerrit patch, or Gitee branch + MR +
+# `ci go` + monitor CI until pass). A -1 carries a reason that is fed back to
+# the worker for revision. When fewer than 3 works remain, the unassigned slots
+# are still created and act as reviewers.
+#
+# Enable per run with `--multi-agent` (or `multi_agent.enabled: true`):
+#   code-agent --multi-agent "work 1" "work 2" "work 3"
+#   code-agent --multi-agent --works-file works.json
+#
+# Isolation: every slot gets its own workspace (git worktree / copy / dir /
+# container) and its own environment (HOME, AGENT_HOME, PYTHONPATH,
+# VIRTUAL_ENV, LD_PRELOAD, LD_LIBRARY_PATH, TRITON_CACHE_DIR, TMPDIR), so one
+# agent's edits, caches or preloaded libraries never leak into another.
+#
+# multi_agent:
+#   enabled: false            # default off; --multi-agent turns it on
+#   agents: 3                 # number of isolated slots (default 3)
+#   max_review_rounds: 3      # review/revision rounds before a work is rejected
+#   isolation:
+#     mode: worktree          # worktree | copy | dir | container
+#     root_dir: .multi-agent  # one workspace per slot lives under this dir
+#     container_image: code-agent:latest   # required when mode: container
+#     python_path: /opt/venv  # VIRTUAL_ENV + PYTHONPATH + PATH/bin per slot
+#     preload_libs:           # LD_PRELOAD per slot
+#       - /opt/tops/lib/libgcusim5.so
+#     library_paths:          # LD_LIBRARY_PATH per slot
+#       - /opt/tops/lib
+#     env:                    # extra env vars applied last (override all)
+#       INTERNAL_GCU_SIM: DRACO
+#       ENABLE_GCU_SIM_FLASH: "1"

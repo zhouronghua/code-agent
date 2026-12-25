@@ -108,13 +108,20 @@ export class NodeTerminalService implements ITerminalService {
 	 * @param cwd default working directory.
 	 * @param _killGraceMs how long a signalled group may take to exit before it is
 	 * SIGKILLed. Configurable so a test can prove the escalation quickly.
+	 * @param _defaultEnv environment layered over `process.env` for every command
+	 * (used by the multi-agent framework to isolate each agent's terminal).
 	 */
-	constructor(cwd: string, private readonly _killGraceMs = DEFAULT_KILL_GRACE_MS) {
+	constructor(
+		cwd: string,
+		private readonly _killGraceMs = DEFAULT_KILL_GRACE_MS,
+		private readonly _defaultEnv?: Record<string, string>,
+	) {
 		this._defaultCwd = cwd;
 	}
 
 	createTerminal(options?: ICreateTerminalOptions): ITerminalInstance {
 		const cwd = options?.config?.cwd || this._defaultCwd;
+		const env = options?.config?.env || this._defaultEnv;
 		// Captured here: the methods of the returned literal run with `this` bound
 		// to that literal, not to this service — reading `this._killGraceMs` inside
 		// `dispose()` yields undefined, and setTimeout(fn, undefined) is 0 ms, i.e.
@@ -141,6 +148,7 @@ export class NodeTerminalService implements ITerminalService {
 				const cmd = addNewLine !== false ? text : text;
 				const child = spawn('sh', ['-c', cmd], {
 					cwd,
+					env,
 					stdio: ['pipe', 'pipe', 'pipe'],
 					// New process group (POSIX) so the whole command tree can be
 					// signalled. stdio is piped, so nothing else changes.

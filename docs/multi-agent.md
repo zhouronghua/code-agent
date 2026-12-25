@@ -1,0 +1,159 @@
+# Multi-Agent Workflow (3 isolated agents + 2-reviewer voting)
+
+`--multi-agent` runs a list of independent work items through **three isolated
+agent slots**. Each slot works on one item; the **other two** agents review it.
+A work is only finalized after **both reviewers vote `+1`**. A `-1` carries a
+reason that is fed back to the worker so it can improve and be re-reviewed.
+
+```
+Round N (up to 3 works)
+  slot 0 ── work w1 ──┐
+  slot 1 ── work w2 ──┤   each work is reviewed by the OTHER two slots
+  slot 2 ── work w3 ──┘
+        │
+        ├─ both reviewers +1 ──► worker finalizes
+        │                         gerrit: commit + push refs/for/<branch>
+        │                         gitee : branch + push + MR + `ci go` + monitor CI
+        │
+        └─ any reviewer -1 ────► reason fed back to worker → revise → re-review
+                                  (up to max_review_rounds; then status=rejected)
+
+Next round: remaining works (fewer than 3 → unassigned slots still exist and review)
+```
+
+## Usage
+
+```bash
+# Positional tasks (each becomes a work item)
+code-agent --multi-agent "work 1" "work 2" "work 3"
+
+# Structured work items (target/repo/branch drive the finalize step)
+code-agent --multi-agent --works-file works.json
+
+# Isolation overrides
+code-agent --multi-agent \
+  --isolation worktree \
+  --isolation-root .multi-agent \
+  --python-path /opt/venv \
+  --preload-libs /opt/tops/lib/libgcusim5.so \
+  --library-paths /opt/tops/lib \
+  --isolation-env INTERNAL_GCU_SIM=DRACO,ENABLE_GCU_SIM_FLASH=1 \
+  "work 1" "work 2" "work 3"
+```
+
+`works.json`:
+
+```json
+[
+  {
+    "id": "w1",
+    "title": "Fix dot kernel",
+    "description": "…",
+    "target": "gerrit",
+    "repo": "kurama",
+    "branch": "main"
+  },
+  {
+    "id": "w2",
+    "title": "Add caps op",
+    "description": "…",
+    "target": "gitee",
+    "repo": "sw/caps",
+    "branch": "master"
+  }
+]
+```
+
+`target` is `gerrit`, `gitee`, or `none` (default). The finalize prompt tells
+the worker exactly what to do for each target:
+
+- **gerrit**: commit and `git push origin HEAD:refs/for/<branch>`, report the change URL.
+- **gitee**: create a branch, push it, create a Merge Request, comment `ci go`,
+  monitor CI until it passes, report the MR URL and CI status.
+- **none**: no external action.
+
+## Isolation
+
+Every slot gets its own workspace and its own environment, so one agent's edits,
+caches or preloaded libraries never leak into another:
+
+| Layer | Per-slot value |
+|---|---|
+| Workspace | `<root>/agent-<n>` (git worktree / copy / dir / container) |
+| `HOME` / `AGENT_HOME` | `<workspace>/.agent-home` |
+| `TMPDIR` | `<workspace>/.tmp` |
+| `TRITON_CACHE_DIR` | `<workspace>/.cache/triton` |
+| `VIRTUAL_ENV` / `PYTHONPATH` / `PATH` | from `python_path` |
+| `LD_PRELOAD` | from `preload_libs` |
+| `LD_LIBRARY_PATH` | from `library_paths` |
+| `AGENT_SLOT` / `AGENT_WORKSPACE` | slot index / workspace path |
+| extra env | `isolation.env` (applied last, overrides everything) |
+
+Isolation modes:
+
+- `worktree` (default): `git worktree add --detach <workspace> HEAD` — own
+  checkout + index, shared object store; falls back to `copy` when the base dir
+  is not a git repo.
+- `copy`: copy the base dir (excluding `node_modules`, `.git`, and the isolation root).
+- `dir`: empty workspace directory.
+- `container`: `docker run -d --name … -v <workspace>:/workspace -w /workspace <image> sleep infinity`;
+  commands run through `docker exec` with the isolation env forwarded.
+
+## Configuration (`config.yaml`)
+
+```yaml
+multi_agent:
+  enabled: false            # --multi-agent turns it on per run
+  agents: 3
+  max_review_rounds: 3
+  isolation:
+    mode: worktree
+    root_dir: .multi-agent
+    container_image: code-agent:latest
+    python_path: /opt/venv
+    preload_libs:
+      - /opt/tops/lib/libgcusim5.so
+    library_paths:
+      - /opt/tops/lib
+    env:
+      INTERNAL_GCU_SIM: DRACO
+      ENABLE_GCU_SIM_FLASH: "1"
+```
+
+CLI flags override the config file.
+
+## Result
+
+`--batch-result <file>` writes a JSON summary:
+
+```json
+{
+  "mode": "multi-agent",
+  "isolation": { "mode": "worktree", "rootDir": "…/.multi-agent" },
+  "slots": [{ "index": 0, "name": "agent-1", "workspaceDir": "…" }],
+  "results": [
+    {
+      "workId": "w1",
+      "status": "approved",
+      "workerSlot": 0,
+      "rounds": 1,
+      "verdicts": [
+        { "reviewerSlot": 1, "vote": 1, "reason": "ok", "round": 1 },
+        { "reviewerSlot": 2, "vote": 1, "reason": "ok", "round": 1 }
+      ],
+      "finalize": { "success": true, "patchUrl": "…" }
+    }
+  ]
+}
+```
+
+Exit code is `0` when every work is `approved`, `1` otherwise.
+
+## Implementation
+
+| File | Role |
+|---|---|
+| `src/vs/workbench/contrib/agent/common/agentMultiAgent.ts` | Isolation env, verdict parser, 3-slot orchestrator (pure, unit-testable) |
+| `vs-core/node-runtime/multiAgentRunner.ts` | Real `AgentLoop` slot runner: work / review / finalize prompts |
+| `vs-core/node-runtime/main.ts` | `--multi-agent` CLI flags + `runMultiAgentMode` |
+| `tests/multi-agent.test.ts` | Isolation, verdict parsing, voting/revision/rounds, prompt contracts |

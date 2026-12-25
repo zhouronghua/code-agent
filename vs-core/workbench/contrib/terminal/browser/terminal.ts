@@ -20,6 +20,12 @@ export interface ICreateTerminalOptions {
 		name?: string;
 		cwd?: string;
 		isFeatureTerminal?: boolean;
+		/**
+		 * Extra environment variables for the spawned command. Used by the
+		 * multi-agent framework to run each agent's terminal in its own isolated
+		 * environment (HOME, PYTHONPATH, LD_PRELOAD, ...).
+		 */
+		env?: Record<string, string>;
 	};
 }
 
