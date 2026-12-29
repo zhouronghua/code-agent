@@ -46,11 +46,50 @@ export const FOOTER_SEPARATOR = ' │ ';
 const MIN_INPUT_AREA = 12;
 
 /**
+ * One character of a rendered line: its text, UTF-16 offset, display column and
+ * display width.
+ */
+interface ICharCell {
+	ch: string;
+	/** UTF-16 offset of the character inside the source string. */
+	u16: number;
+	/** Display column where the character starts. */
+	col: number;
+	/** Display width in columns (0, 1 or 2). */
+	width: number;
+}
+
+/**
+ * Measure `text` into character cells.
+ *
+ * This is the core of the CJK/mixed-width fix. Every position on the line — the
+ * start of the visible window, the cursor, the right edge — is a *column*, but a
+ * terminal can only place whole characters. Converting once into cells (and
+ * always landing on a cell boundary afterwards) is what stops a wide char from
+ * being cut in half, which used to shift the cursor by one column each time it
+ * crossed a Chinese character.
+ */
+function measureCells(text: string): ICharCell[] {
+	const cells: ICharCell[] = [];
+	let u16 = 0;
+	let col = 0;
+	for (const ch of text) {
+		const width = charWidth(ch.codePointAt(0) || 0);
+		cells.push({ ch, u16, col, width });
+		u16 += ch.length;
+		col += width;
+	}
+	return cells;
+}
+
+/**
  * Slice `text` to the display-column window `[startCol, startCol + width)`.
  *
  * CJK characters count as 2 columns, so a naive `slice()` would cut a wide
  * character in half and shift the rest of the line. A character that straddles
- * the window edge is dropped rather than half-rendered.
+ * either window edge is dropped rather than half-rendered — including the right
+ * edge: emitting a 2-column char into a 1-column slot would push the line one
+ * column past `width` and wrap the terminal row.
  */
 export function sliceByWidth(text: string, startCol: number, width: number): string {
 	if (width <= 0) return '';
@@ -59,9 +98,9 @@ export function sliceByWidth(text: string, startCol: number, width: number): str
 	let col = 0;
 	for (const ch of plain) {
 		const cw = charWidth(ch.codePointAt(0) || 0);
-		if (col + cw <= startCol) { col += cw; continue; }
-		if (col >= startCol + width) break;
-		if (col < startCol) { col += cw; continue; }
+		if (col + cw <= startCol) { col += cw; continue; }   // fully left of window
+		if (col < startCol) { col += cw; continue; }         // straddles left edge
+		if (col + cw > startCol + width) break;              // would straddle right edge
 		out += ch;
 		col += cw;
 	}
@@ -78,6 +117,11 @@ export function sliceByWidth(text: string, startCol: number, width: number): str
  *   3. When the input is wider than the input area, the visible window scrolls
  *      so the cursor stays in view (the cursor sits at the right edge while
  *      typing at the end, and the window follows it leftwards).
+ *   4. Every window edge and the cursor land on CHARACTER boundaries, so a
+ *      wide (CJK) character is never cut in half: the emitted line is never
+ *      wider than `cols` (a 1-column overflow wraps the terminal row and shows
+ *      up as the whole footer shifting) and the cursor column always matches
+ *      the character the cursor is actually on.
  */
 export function renderFooter(state: IFooterState, cols: number): IFooterRender {
 	const safeCols = Math.max(20, Math.floor(cols));
@@ -101,15 +145,39 @@ export function renderFooter(state: IFooterState, cols: number): IFooterRender {
 	}
 
 	// ---- input window ----
-	const visibleW = Math.max(1, inputAreaW - promptW);
-	const inputW = displayWidth(input);
-	const cursorColInInput = displayWidth(input.slice(0, cursor));
-	let windowStart = 0;
-	if (inputW > visibleW) {
-		// Keep the cursor at the right edge of the window, clamped to the text.
-		windowStart = Math.max(0, Math.min(cursorColInInput - visibleW + 1, inputW - visibleW));
+	const visibleW = Math.max(0, inputAreaW - promptW);
+	const cells = measureCells(input);
+	const lastCell = cells.length ? cells[cells.length - 1] : undefined;
+	const inputW = lastCell ? lastCell.col + lastCell.width : 0;
+
+	// `cursor` is a UTF-16 index (readline counts code units). Snap it onto the
+	// character boundary that contains it: a cursor sitting inside a surrogate
+	// pair would otherwise measure 1 column for a 2-column glyph.
+	let cursorCell = 0;
+	while (cursorCell < cells.length && cells[cursorCell].u16 < cursor) cursorCell++;
+	const cursorColInInput = cursorCell < cells.length ? cells[cursorCell].col : inputW;
+
+	// Pick the first visible CHARACTER. Nothing scrolls while the input (plus the
+	// cursor cell) fits; otherwise the window slides just far enough to keep the
+	// cursor — and the whole character it sits on — on the row, always landing on
+	// a character boundary so no wide char is cut at the left edge.
+	let startIdx = 0;
+	if (inputW > visibleW || cursorColInInput > visibleW - 1) {
+		const cursorEnd = cursorCell < cells.length
+			? cells[cursorCell].col + cells[cursorCell].width
+			: cursorColInInput;
+		const floor = Math.max(cursorColInInput - (visibleW - 1), cursorEnd - visibleW);
+		const maxStart = Math.max(0, Math.min(cursorCell, cells.length - 1));
+		while (startIdx < maxStart && cells[startIdx].col < floor) startIdx++;
 	}
-	const visibleInput = sliceByWidth(input, windowStart, visibleW);
+	const windowStart = cells.length ? cells[startIdx].col : 0;
+
+	// Take whole characters only: every emitted cell must still fit the row.
+	let endIdx = startIdx;
+	while (endIdx < cells.length && cells[endIdx].col + cells[endIdx].width - windowStart <= visibleW) {
+		endIdx++;
+	}
+	const visibleInput = cells.slice(startIdx, endIdx).map(c => c.ch).join('');
 
 	const statusPart = statusW > 0 ? padToWidth(truncateToWidth(statusText, statusW), statusW) : '';
 	const text = statusPart + sep + prompt + visibleInput;
