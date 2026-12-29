@@ -188,32 +188,83 @@ export function extractUrl(text: string, pattern: RegExp): string | undefined {
  * the reply is the authoritative one (e.g. "CI failed first, then passed after
  * retry" → passed). Returns `undefined` when the reply never mentions a CI
  * status, so a `target: none` work is not misread as a CI failure.
+ *
+ * Local test tallies are NOT a CI verdict: a finalize answer that reports the
+ * worker's own verification ("pytest: 40 passed, 3 failed", "check: 0 failed")
+ * used to parse as `failed` and turned a good run into `error=CI failed`
+ * (session session_1798521883223_hnuj9u). Counts and negated forms are removed
+ * before the status words are scanned.
  */
 export function parseCiStatus(text: string): 'passed' | 'failed' | undefined {
 	const t = text || '';
 	if (!/\b(ci|pipeline|check|checks|job|mr|merge request)\b/i.test(t)) return undefined;
+	const cleaned = t
+		// "40 passed" / "3 failed" / "0 failures" — local test tallies.
+		.replace(/\b\d+\s+(?:passed|passing|failed|failing|failure|failures|skipped|errors?)\b/gi, ' ')
+		// "no failures" / "without failure" / "0 errors" — negations.
+		.replace(/\b(?:no|zero|without|not|any)\s+(?:any\s+)?(?:ci\s+)?(?:failures?|failed|failing|errors?)\b/gi, ' ')
+		.replace(/\bno\s+errors?\b/gi, ' ');
 	const re = /\b(pass|passed|passing|success|succeeded|green|fail|failed|failing|failure|red)\b/gi;
 	let last: 'passed' | 'failed' | undefined;
 	let m: RegExpExecArray | null;
-	while ((m = re.exec(t)) !== null) {
+	while ((m = re.exec(cleaned)) !== null) {
 		const word = m[1].toLowerCase();
 		last = /^(pass|passed|passing|success|succeeded|green)$/.test(word) ? 'passed' : 'failed';
 	}
 	return last;
 }
 
-/** Capture the uncommitted diff of a slot's workspace (best effort). */
+/** Scratch dirs the isolation layer creates inside every slot workspace. */
+export const WORKSPACE_SCRATCH_DIRS = ['.agent-home', '.tmp', '.cache'];
+
+/** `git` pathspecs that keep the isolation scratch dirs out of a diff. */
+export function workspaceDiffExcludes(): string {
+	return WORKSPACE_SCRATCH_DIRS.map(d => `':(exclude)${d}'`).join(' ');
+}
+
+/**
+ * Diff of the slot workspace against the commit the workspace started from.
+ *
+ * Comparing to `HEAD` is wrong twice over: (a) a worker that COMMITS its work
+ * leaves `git diff HEAD` empty, so the reviewers were shown "no diff" and the
+ * finalize step exported no patch (branch
+ * user/ronghua.zhou/draco-gemm-copy-daily-tests in
+ * session_1798521883223_hnuj9u); (b) untracked files (a brand new test module)
+ * never show up at all. Staging everything first and diffing against the base
+ * commit covers committed + staged + untracked changes in one unified diff.
+ */
+export async function workspaceDiff(env: AgentEnvironment): Promise<string> {
+	const exclude = workspaceDiffExcludes();
+	// Stage everything (new files included) so the diff is complete.
+	await env.exec(`git add -A -- . ${exclude} 2>/dev/null`, { timeoutMs: 20_000 });
+	const base = env.baseCommit;
+	const probes = base
+		? [
+			`git diff --cached ${base} -- . ${exclude} 2>/dev/null`,
+			`git diff ${base} -- . ${exclude} 2>/dev/null`,
+		]
+		: [
+			`git diff --cached HEAD -- . ${exclude} 2>/dev/null`,
+			`git diff --cached -- . ${exclude} 2>/dev/null`,
+			`git diff HEAD -- . ${exclude} 2>/dev/null`,
+			`git diff -- . ${exclude} 2>/dev/null`,
+		];
+	for (const cmd of probes) {
+		const res = await env.exec(cmd, { timeoutMs: 30_000 });
+		const diff = (res.stdout || '').trim();
+		if (diff) return diff;
+	}
+	return '';
+}
+
+/** Capture the workspace diff of a slot (best effort, bounded for reviewers). */
 export async function captureWorkspaceDiff(env: AgentEnvironment): Promise<string | undefined> {
-	const res = await env.exec('git diff HEAD 2>/dev/null || git diff 2>/dev/null', { timeoutMs: 15_000 });
-	const diff = (res.stdout || '').trim();
+	const diff = await workspaceDiff(env);
 	if (!diff) return undefined;
 	// Keep the diff bounded so it cannot blow up the reviewer's context.
 	const MAX = 20_000;
 	return diff.length > MAX ? diff.slice(0, MAX) + `\n... (truncated, ${diff.length - MAX} more chars)` : diff;
 }
-
-/** Scratch dirs the isolation layer creates inside every slot workspace. */
-const WORKSPACE_SCRATCH_DIRS = ['.agent-home', '.tmp', '.cache'];
 
 /**
  * Export the slot workspace's changes as a patch file.
@@ -225,6 +276,10 @@ const WORKSPACE_SCRATCH_DIRS = ['.agent-home', '.tmp', '.cache'];
  * the slot workspaces (`<isolationRoot>/patches/<workId>.patch`) so it survives
  * the worktree cleanup.
  *
+ * The diff is taken against the commit the workspace started from, so a worker
+ * that committed (or created a branch) in its worktree still yields the full
+ * patch — `git diff HEAD` was empty in that case and lost the whole change.
+ *
  * The isolation scratch dirs (per-slot session store, tmp, caches) are excluded
  * from the patch — they are harness state, not the agent's change.
  */
@@ -232,23 +287,7 @@ export async function exportWorkspacePatch(
 	env: AgentEnvironment,
 	workId: string,
 ): Promise<{ patchFile?: string; diff?: string }> {
-	const exclude = WORKSPACE_SCRATCH_DIRS.map(d => `':(exclude)${d}'`).join(' ');
-	// Stage everything (new files included) so the patch is complete.
-	await env.exec(`git add -A -- . ${exclude} 2>/dev/null`, { timeoutMs: 20_000 });
-	// `--cached HEAD` covers a normal repo; `--cached` alone covers an unborn
-	// HEAD (fresh repo); the worktree diffs are the last resort.
-	const probes = [
-		`git diff --cached HEAD -- . ${exclude} 2>/dev/null`,
-		`git diff --cached -- . ${exclude} 2>/dev/null`,
-		`git diff HEAD -- . ${exclude} 2>/dev/null`,
-		`git diff -- . ${exclude} 2>/dev/null`,
-	];
-	let diff = '';
-	for (const cmd of probes) {
-		const res = await env.exec(cmd, { timeoutMs: 30_000 });
-		diff = (res.stdout || '').trim();
-		if (diff) break;
-	}
+	const diff = await workspaceDiff(env);
 	if (!diff) return {};
 	const dir = nodePath.join(nodePath.dirname(env.workspaceDir), 'patches');
 	fs.mkdirSync(dir, { recursive: true });
@@ -366,13 +405,19 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 	 * lived only in the transient `IWorkOutput.error`. The session is written
 	 * under the slot's isolated AGENT_HOME, so slots never overwrite each other's
 	 * history, and `error` is stored on the session itself.
+	 *
+	 * The store lives at `<isolationRoot>/sessions/<slot>/`, NOT inside the slot
+	 * workspace: the workspace is a throwaway git worktree that `dispose()`
+	 * deletes, and with it went the only record of what the worker actually did
+	 * (a failed run could not be diagnosed afterwards).
 	 */
 	private _saveSession(loop: AgentLoop, mode: AgentMode, label: string, error?: string): void {
 		try {
 			const env = this._slot.environment;
 			const state = loop.exportSessionState();
 			if (state.messages.length === 0) return;
-			const manager = new AgentSessionManager(env.workspaceDir, nodePath.join(env.env.AGENT_HOME, 'sessions'));
+			const sessionsDir = nodePath.join(nodePath.dirname(env.workspaceDir), 'sessions', this._slot.name);
+			const manager = new AgentSessionManager(env.workspaceDir, sessionsDir);
 			manager.saveSession(
 				manager.generateId(),
 				`multi-agent ${this._slot.name} ${label}`,
@@ -420,19 +465,10 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 		const { text, error } = await this._runPrompt(prompt, AgentMode.Agent, `finalize ${work.id}`);
 		const patchUrl = extractUrl(text, /https?:\/\/[^\s)]+\/c\/[^\s)]+/);
 		const mrUrl = extractUrl(text, /https?:\/\/[^\s)]+\/merge_requests\/\d+/);
-		const ciStatus = parseCiStatus(text);
 		// Always export the workspace diff: an approved work must leave a real
 		// patch the user can apply, not just a summary.
 		const { patchFile } = await exportWorkspacePatch(env, work.id);
-		let finalizeError = error;
-		if (!finalizeError && ciStatus === 'failed') finalizeError = 'CI failed';
-		if (!finalizeError && target === 'none' && !patchFile) {
-			// "APPROVED" with nothing to apply is the bug this guards against.
-			finalizeError = 'no changes in the isolated workspace — nothing to patch';
-		}
-		if (!finalizeError && target !== 'none' && !patchUrl && !mrUrl && !patchFile) {
-			finalizeError = `no ${target} change/MR URL and no workspace diff — nothing was delivered`;
-		}
+		const { error: finalizeError, ciStatus } = resolveFinalizeOutcome(target, text, patchFile, error);
 		const success = !finalizeError;
 		this._log(`finalized ${work.id}: ${success ? 'ok' : 'failed'}${patchFile ? ` patch=${patchFile}` : ''}`);
 		return {
@@ -446,7 +482,49 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 		};
 	}
 
+	/**
+	 * Export the workspace patch without finalizing (rejected/cancelled work).
+	 * Returns the patch path, or undefined when the workspace has no change.
+	 */
+	async exportPatch(work: IWorkItem): Promise<string | undefined> {
+		const { patchFile } = await exportWorkspacePatch(this._slot.environment, work.id);
+		this._log(`exported patch for ${work.id}${patchFile ? `: ${patchFile}` : ' (no changes)'}`);
+		return patchFile;
+	}
+
 	dispose(): void {
 		// Each call owns its AgentLoop and disposes it; nothing slot-wide to free.
 	}
+}
+
+/**
+ * Decide whether a finalize answer succeeded.
+ *
+ * Pure so the rules can be asserted without an LLM. The rules that matter:
+ *
+ *  - a `target: none` work has NO CI, so its reply is never read as a CI
+ *    verdict (the local pytest tally in the reply turned a good run into
+ *    `error=CI failed`, session session_1798521883223_hnuj9u);
+ *  - an approved work with no patch/diff delivered anything fails loudly
+ *    instead of reporting APPROVED with nothing to apply.
+ */
+export function resolveFinalizeOutcome(
+	target: string,
+	text: string,
+	patchFile: string | undefined,
+	runError: string | undefined,
+): { error?: string; ciStatus?: 'passed' | 'failed' } {
+	const ciStatus = target === 'none' ? undefined : parseCiStatus(text);
+	let error = runError;
+	if (!error && ciStatus === 'failed') error = 'CI failed';
+	if (!error && target === 'none' && !patchFile) {
+		// "APPROVED" with nothing to apply is the bug this guards against.
+		error = 'no changes in the isolated workspace — nothing to patch';
+	}
+	const patchUrl = extractUrl(text, /https?:\/\/[^\s)]+\/c\/[^\s)]+/);
+	const mrUrl = extractUrl(text, /https?:\/\/[^\s)]+\/merge_requests\/\d+/);
+	if (!error && target !== 'none' && !patchUrl && !mrUrl && !patchFile) {
+		error = `no ${target} change/MR URL and no workspace diff — nothing was delivered`;
+	}
+	return { error, ciStatus };
 }

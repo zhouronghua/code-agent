@@ -482,17 +482,25 @@ REPL 命令：
   `code-agent --session <id>`（或 `--resume`）会跳过已 approved 的 work、把剩下的重新排队继续跑。
 - **退出时恢复终端**：独立运行时回到 canonical 模式（shell 换行/回显正常）；从 REPL 进入时
   退出后保持 raw 模式给 footer，且 TUI 占用屏幕期间 REPL 的 readline 不再抢 Ctrl+C（不会
-  打印 `Goodbye!` 把 REPL 杀掉）。
+  打印 `Goodbye!` 把 REPL 杀掉）。**被信号杀掉（`kill` / 非 raw 终端下的 Ctrl+C）时同样恢复**：
+  离开备用屏、显示光标、复位滚动区域；否则 shell 里回车不再换行。TUI 停下后会把共享 stdin
+  `resume()` 回来（`readline.close()` 会 `pause()` 它），否则 REPL 的输入行收不到按键。
 - 详见 `docs/multi-agent.md`。
 
 #### 底部固定行（状态 + 输入，永不被 agent 输出刷掉）
 
-终端**最后一行**是固定 footer：`<状态> │ <提示符><输入>`。agent 的所有输出都写在
-它上方的滚动区域（DECSTBM）里，所以：
+终端**最后一行**是固定 footer：`<状态> │ <提示符><输入>`。agent 的输出写在这一行之上并
+**按终端正常滚动**，所以：
 
 - 无论单 agent 还是多 agent，最后一行都不会被 agent 自己的打印冲掉；
+- 滚出屏幕的输出**留在终端的 scrollback 里**：鼠标滚轮上/下可以翻看历史输出
+  （早期版本用 DECSTBM 滚动区域把输出限制在最后一行之上，终端会把滚出区域的行走丢，
+  scrollback 是空的 —— 滚轮只能看到最后一页，已改掉）；
+- **键盘上下键翻输入历史**（bash 语义：即使已经敲了字，↑ 也总是上一条提交过的输入，
+  ↓ 回到正在编辑的草稿；不再是 readline 的「前缀过滤搜索」）；
 - 状态区实时显示 `Agent · running · <工具名> · 12s` 这类信息，长任务也能看出在跑什么；
-- 输入区始终可编辑（readline 的行编辑 / 历史 / Tab 补全照常工作），光标停在 footer 上；
+- 输入区始终可编辑（readline 的行编辑 / Tab 补全照常工作），**光标停在 footer 的输入插入点**
+  并显式 `ESC[?25h` 显示（被 kill 掉的全屏 UI 可能把光标藏起来，footer 每次渲染都会重新显示）；
 - 多 agent 分屏 TUI 的最后一行同样是输入行，输入的内容会作为新的 work item 排进下一轮，
   `/quit` 在当前轮结束后取消。
 

@@ -1,6 +1,6 @@
 {
   "name": "@zhouronghua/code-agent",
-  "version": "0.3.103",
+  "version": "0.3.104",
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
   },
@@ -69,6 +69,8 @@
     "test:tool-arguments": "esbuild tests/tool-arguments.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/tool-arguments.test.mjs --tsconfig=tsconfig.json && node build/tool-arguments.test.mjs",
     "test:e2e-batch": "node tests/e2e-batch-exit.mjs",
     "test:e2e-multi-agent-patch": "node tests/e2e-multi-agent-patch.mjs",
+    "test:e2e-footer-pty": "python3 tests/e2e-footer-pty.py",
+    "test:e2e-multi-agent-pty": "python3 tests/e2e-multi-agent-exit-pty.py",
     "test:session-cwd": "esbuild tests/session-cwd-resume.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/session-cwd-resume.test.mjs --tsconfig=tsconfig.json && node build/session-cwd-resume.test.mjs",
     "test:fallback-limits": "esbuild tests/fallback-limits.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/fallback-limits.test.mjs --tsconfig=tsconfig.json && node build/fallback-limits.test.mjs",
     "test:fallback-stuck": "esbuild tests/fallback-stuck.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/fallback-stuck.test.mjs --tsconfig=tsconfig.json && node build/fallback-stuck.test.mjs",

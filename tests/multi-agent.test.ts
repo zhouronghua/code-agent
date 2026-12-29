@@ -41,6 +41,7 @@ import {
 	extractUrl,
 	parseCiStatus,
 	exportWorkspacePatch,
+	resolveFinalizeOutcome,
 } from '../vs-core/node-runtime/multiAgentRunner';
 import {
 	stripAnsi,
@@ -54,6 +55,13 @@ import {
 	ITuiState,
 } from 'vs/workbench/contrib/agent/common/agentMultiAgentTui';
 import { MultiAgentTui } from '../vs-core/node-runtime/multiAgentTui';
+import { PinnedFooter } from '../vs-core/node-runtime/pinnedFooter';
+import {
+	TERMINAL_RESTORE_SEQUENCE,
+	markTerminalOwned,
+	terminalOwned,
+	restoreTerminalSync,
+} from '../vs-core/node-runtime/terminalState';
 import { defaultMultiAgentRoot } from 'vs/workbench/contrib/agent/common/agentConfig';
 import { AgentSessionManager } from 'vs/workbench/contrib/agent/common/agentSessions';
 
@@ -208,6 +216,9 @@ interface IFakeScript {
 class FakeRunner implements IAgentSlotRunner {
 	workCalls: Array<{ workId: string; feedback?: string }> = [];
 	reviewCalls: Array<{ workId: string; reviewer: string; round: number }> = [];
+	/** Diff each reviewer was shown, per round — proves revisions are re-reviewed. */
+	reviewedDiffs: Array<{ workId: string; reviewer: string; round: number; diff?: string }> = [];
+	patchExportCalls: string[] = [];
 	finalizeCalls: string[] = [];
 	disposed = false;
 	private _reviewRounds = new Map<string, number>();
@@ -223,12 +234,18 @@ class FakeRunner implements IAgentSlotRunner {
 		return { summary: `done ${work.id}${feedback ? ' (revised)' : ''}`, success: true };
 	}
 
-	async review(work: IWorkItem, _output: IWorkOutput): Promise<IReviewDecision> {
+	async review(work: IWorkItem, output: IWorkOutput): Promise<IReviewDecision> {
 		const round = (this._reviewRounds.get(work.id) || 0) + 1;
 		this._reviewRounds.set(work.id, round);
 		this.reviewCalls.push({ workId: work.id, reviewer: this.slot.name, round });
+		this.reviewedDiffs.push({ workId: work.id, reviewer: this.slot.name, round, diff: output.diff });
 		if (this._script.verdict) return this._script.verdict(work.id, this.slot.index, round);
 		return { vote: 1, reason: 'ok' };
+	}
+
+	async exportPatch(work: IWorkItem): Promise<string | undefined> {
+		this.patchExportCalls.push(work.id);
+		return `/tmp/iso/patches/${work.id}.patch`;
 	}
 
 	async finalize(work: IWorkItem, _output: IWorkOutput): Promise<IFinalizeResult> {
@@ -316,6 +333,49 @@ console.log('\n[4b] -1 with reason → worker revises → re-review → 2x +1 �
 	eq(worker.workCalls.length, 2, 'worker ran twice (initial + revision)');
 	ok(worker.workCalls[1].feedback?.includes('missing regression test'), 'revision feedback carries the -1 reason');
 	eq(worker.finalizeCalls.length, 1, 'finalized once after approval');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[4b2] a -1 revision is re-reviewed with the UPDATED patch');
+{
+	const root = tmpRoot('revise-diff');
+	const { orchestrator, runners } = makeOrchestrator(root, {
+		work: (workId, feedback) => ({
+			summary: feedback ? 'added the regression test' : 'first attempt',
+			diff: feedback ? '+added regression test' : '+first attempt',
+			success: true,
+		}),
+		verdict: (workId, reviewerSlot, round) =>
+			round === 1 && reviewerSlot === 1
+				? { vote: -1, reason: 'no regression test' }
+				: { vote: 1, reason: 'ok' },
+	});
+	const result = await orchestrator.run([work('w1')]);
+	eq(result.results[0].status, 'approved', 'revised work approved');
+
+	// Round 1: both reviewers saw the first diff. Round 2: both saw the update.
+	for (const reviewer of [1, 2]) {
+		const seen = runners[reviewer].reviewedDiffs.filter(d => d.workId === 'w1');
+		ok(seen.some(d => d.round === 1 && d.diff === '+first attempt'), `reviewer ${reviewer} saw the first patch`);
+		ok(seen.some(d => d.round === 2 && d.diff === '+added regression test'), `reviewer ${reviewer} re-reviewed the UPDATED patch`);
+	}
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[4b3] rejected work still exports its patch (a -1 never discards the change)');
+{
+	const root = tmpRoot('rejpatch');
+	const { orchestrator, runners } = makeOrchestrator(root, {
+		verdict: () => ({ vote: -1, reason: 'still broken' }),
+		work: (workId) => ({ summary: `edited ${workId}`, diff: '+attempt', success: true }),
+	}, { maxReviewRounds: 2 });
+	const result = await orchestrator.run([work('bad')]);
+	const r = result.results[0];
+
+	eq(r.status, 'rejected', 'work rejected after max rounds');
+	eq(runners[0].patchExportCalls.length, 1, 'the rejected work exported its patch once');
+	eq(r.patchFile, '/tmp/iso/patches/bad.patch', 'the rejected result carries the patch path');
+	eq(runners[0].finalizeCalls.length, 0, 'rejected work is still not finalized');
 	fs.rmSync(root, { recursive: true, force: true });
 }
 
@@ -472,6 +532,42 @@ console.log('\n[6] parseCiStatus');
 	eq(parseCiStatus('CI passed, then a later check failed'), 'failed', 'last status wins (failure)');
 	eq(parseCiStatus('MR created, no CI yet'), undefined, 'no status word → undefined');
 	eq(parseCiStatus('done'), undefined, 'no CI mention → undefined');
+
+	// Local verification tallies are NOT a CI verdict (session
+	// session_1798521883223_hnuj9u failed with `error=CI failed` because the
+	// finalize answer reported its own pytest run).
+	eq(parseCiStatus('check results: 40 passed, 3 failed'), undefined, 'local pytest tally with "failed" is not a CI failure');
+	eq(parseCiStatus('verification check done, 0 failed'), undefined, '"0 failed" is not a CI failure');
+	eq(parseCiStatus('CI passed, no failures'), 'passed', '"no failures" does not flip a passed CI');
+	eq(parseCiStatus('job summary: 12 tests, 0 errors'), undefined, '"0 errors" is not a CI failure');
+}
+
+console.log('\n[6b] resolveFinalizeOutcome: target none never reads a CI verdict');
+{
+	const withTally = 'Local verification: pytest 40 passed, 3 failed (flaky), then all passed.';
+
+	// The exact regression: a target-none work whose reply mentions a check +
+	// a failure tally used to fail with `CI failed` instead of being approved.
+	const none = resolveFinalizeOutcome('none', withTally, '/tmp/iso/patches/work-1.patch', undefined);
+	eq(none.error, undefined, 'target none ignores CI-ish text when a patch exists');
+	eq(none.ciStatus, undefined, 'target none has no CI status');
+
+	// target none with NO patch must still fail loudly (nothing to apply).
+	const noneNoPatch = resolveFinalizeOutcome('none', 'done', undefined, undefined);
+	ok(!!noneNoPatch.error && noneNoPatch.error.includes('no changes'), 'target none without a patch still fails');
+
+	// A real CI failure on a Gerrit patch still fails.
+	const gerrit = resolveFinalizeOutcome('gerrit', 'patch: https://g/git/c/123\nCI failed', '/tmp/p.patch', undefined);
+	eq(gerrit.ciStatus, 'failed', 'gerrit target still reads CI failed');
+	eq(gerrit.error, 'CI failed', 'gerrit CI failure is still an error');
+
+	// The Gerrit URL + passed CI is a success.
+	const gerritOk = resolveFinalizeOutcome('gerrit', 'https://g/git/c/123 — CI passed', undefined, undefined);
+	eq(gerritOk.error, undefined, 'gerrit patch URL + CI passed is approved');
+
+	// The LLM/run error always wins.
+	const runErr = resolveFinalizeOutcome('none', 'all good', '/tmp/p.patch', 'LLM timeout');
+	eq(runErr.error, 'LLM timeout', 'run error is preserved');
 }
 
 // ---------------------------------------------------------------------------
@@ -898,6 +994,27 @@ console.log('\n[10b] exportWorkspacePatch writes the workspace diff to <root>/pa
 	const clean = await exportWorkspacePatch(env, 'work-2');
 	ok(!clean.patchFile, 'clean workspace → no patch file');
 	await env.dispose();
+
+	// ---- A worker that COMMITS (or branches) still yields its patch ----
+	//
+	// session_1798521883223_hnuj9u: the worker committed on a new branch inside
+	// its worktree, `git diff HEAD` was empty, so the reviewers saw no diff and
+	// finalize exported nothing (`no changes in the isolated workspace`).
+	const committedRoot = tmpRoot('patchiso2');
+	const env2 = new AgentEnvironment(0, dirSpec(committedRoot, { baseDir: repo, mode: 'worktree' }));
+	await env2.prepare();
+	ok(!!env2.baseCommit, 'the slot records the commit its workspace started from');
+	fs.writeFileSync(nodePath.join(env2.workspaceDir, 'foo.txt'), 'fixed after commit\n');
+	fs.writeFileSync(nodePath.join(env2.workspaceDir, 'added_test.py'), 'def test_x(): pass\n');
+	await env2.exec('git checkout -q -b user/test/committed-work && git add -A && git -c user.email=t@e.com -c user.name=t commit -q -m "worker commit"');
+	eq((await env2.exec('git diff HEAD')).stdout.trim(), '', 'committing leaves `git diff HEAD` empty (the old capture)');
+
+	const committed = await exportWorkspacePatch(env2, 'work-3');
+	ok(!!committed.diff && committed.diff.includes('fixed after commit'), 'committed edit is in the patch');
+	ok(!!committed.diff && committed.diff.includes('added_test.py'), 'committed new file is in the patch');
+	ok(!!committed.patchFile && fs.existsSync(committed.patchFile), 'committed work still writes a patch file');
+	await env2.dispose();
+	fs.rmSync(committedRoot, { recursive: true, force: true });
 	fs.rmSync(root, { recursive: true, force: true });
 	fs.rmSync(repo, { recursive: true, force: true });
 }
@@ -947,6 +1064,182 @@ console.log('\n[10c] MultiAgentTui restores the owner\'s raw mode (REPL footer s
 	tui2.start();
 	tui2.stop();
 	eq(input2.isRaw, false, 'standalone run leaves the terminal in canonical mode');
+}
+
+console.log('\n[7g] MultiAgentTui.stop() resumes the shared stdin (REPL stays usable)');
+{
+	// `readline.close()` pauses its input. When the TUI runs on top of the REPL
+	// footer, that pause left the footer's readline with no keystrokes at all:
+	// the prompt was on screen but Enter did nothing, and the event loop drained
+	// so the CLI exited right after the run.
+	const stream = new FakeStream();
+	let resumes = 0;
+	let pauses = 0;
+	class FakeInput extends EventEmitter {
+		isTTY = true;
+		isRaw = false;
+		setRawMode(mode: boolean): this { this.isRaw = mode; return this; }
+		resume(): this { resumes++; return this; }
+		pause(): this { pauses++; return this; }
+		write(): boolean { return true; }
+	}
+	const input = new FakeInput();
+	const tui = new MultiAgentTui({
+		enabled: true,
+		agentCount: 3,
+		cwd: '/work/repo',
+		isolationRoot: '/work/repo/.multi-agent',
+		worksTotal: 1,
+		out: stream as any,
+		input: input as any,
+	});
+	tui.start();
+	tui.stop();
+	ok(resumes > 0, 'stdin is resumed after the TUI stops');
+}
+
+console.log('\n[7h] terminalState: exit restores the shell context');
+{
+	eq(TERMINAL_RESTORE_SEQUENCE.includes('\x1b[r'), true, 'restore resets the DECSTBM scroll region (Enter newlines again)');
+	eq(TERMINAL_RESTORE_SEQUENCE.includes('\x1b[?1049l'), true, 'restore leaves the alternate screen');
+	eq(TERMINAL_RESTORE_SEQUENCE.includes('\x1b[?25h'), true, 'restore shows the cursor');
+
+	// markTerminalOwned gates the exit hook: without an owner nothing is written.
+	markTerminalOwned(false);
+	eq(terminalOwned(), false, 'no UI → terminal not owned');
+	markTerminalOwned(true);
+	eq(terminalOwned(), true, 'a UI owning the terminal marks it owned');
+	markTerminalOwned(false);
+
+	// Writing a fake fd: restoreTerminalSync emits the sequence and clears raw.
+	const written: string[] = [];
+	const fakeOut: any = {
+		isTTY: true,
+		fd: 42,
+		write: (s: string) => { written.push(s); return true; },
+	};
+	let rawOff = 0;
+	const fakeIn: any = { isTTY: true, isRaw: true, setRawMode: (m: boolean) => { if (!m) rawOff++; return fakeIn; } };
+	restoreTerminalSync(fakeOut, fakeIn);
+	eq(rawOff, 1, 'raw mode is switched off when it is still on');
+	// fs.writeSync on a non-fd number would throw; the sequence is checked via the
+	// stream write fallback used when fd is not writable.
+	const fakeOut2: any = { isTTY: true, write: (s: string) => { written.push(s); return true; } };
+	restoreTerminalSync(fakeOut2, { isTTY: false } as any);
+}
+
+console.log('\n[7i] PinnedFooter marks terminal ownership (exit hook knows it must restore)');
+{
+	const out = new FakeStream();
+	const input = new (class extends EventEmitter {
+		isTTY = true;
+		isRaw = false;
+		setRawMode(m: boolean): this { this.isRaw = m; return this; }
+		resume(): this { return this; }
+		pause(): this { return this; }
+	})();
+	const footer = new PinnedFooter({ out: out as any, input: input as any });
+	footer.start();
+	eq(terminalOwned(), true, 'an active footer owns the terminal');
+	footer.stop();
+	eq(terminalOwned(), false, 'stopping the footer releases it');
+	footer.dispose();
+}
+
+console.log('\n[7j] PinnedFooter scrollback + cursor visibility');
+{
+	// The DECSTBM scroll region made the terminal DISCARD lines scrolled out of
+	// the footer area, so the mouse wheel only ever showed the last page and the
+	// cursor on the last row could end up outside the region. Output must scroll
+	// normally, and the caret must be shown + positioned on the input row.
+	const out = new FakeStream();
+	out.rows = 24;
+	out.columns = 80;
+	const input = new (class extends EventEmitter {
+		isTTY = true;
+		isRaw = false;
+		line = '';
+		cursor = 0;
+		setRawMode(m: boolean): this { this.isRaw = m; return this; }
+		resume(): this { return this; }
+		pause(): this { return this; }
+	})();
+	const footer = new PinnedFooter({ out: out as any, input: input as any });
+	footer.start();
+	const started = out.output;
+	ok(started.includes('\x1b[?25h'), 'the footer shows the cursor (a killed full-screen UI may have hidden it)');
+	ok(!/\x1b\[1;\d+r/.test(started), 'the footer does NOT set a DECSTBM scroll region (scrollback stays intact)');
+
+	out.output = '';
+	footer.write('line one\nline two\npart');
+	ok(out.output.includes('line one\r\n'), 'output lines scroll normally (kept in scrollback)');
+	ok(out.output.includes('line two\r\n'), 'second output line written');
+	ok(out.output.includes('part\r\n'), 'the trailing partial line is pushed above the footer row');
+	ok(!/\x1b\[1;\d+r/.test(out.output), 'writing output never sets a scroll region');
+	ok(out.output.includes('\x1b[24;1H'), 'the output is written on the footer row and scrolls from there');
+
+	// Next chunk continues the same partial line: it erases the block first.
+	out.output = '';
+	footer.write('ial\n');
+	ok(out.output.includes('\x1b[J') || out.output.includes('\x1b[24;1H'), 'the previous partial block is erased before rewriting');
+	ok(out.output.includes('partial\r\n'), 'the partial line is completed across chunks');
+
+	// The footer redraw puts the caret on the input row.
+	out.output = '';
+	(footer as any)._inputText = 'abc';
+	(footer as any)._cursor = 3;
+	(footer as any)._renderFooter();
+	ok(/\x1b\[24;1H\x1b\[2K/.test(out.output), 'the footer row is cleared and redrawn');
+	ok(/\x1b\[24;\d+H$/.test(out.output), 'the cursor is parked on the caret position in the footer row');
+	ok(out.output.includes('\x1b[?25h'), 'the render re-asserts cursor visibility');
+
+	footer.stop();
+	ok(!/\x1b\[2;\d+r|\x1b\[1;2\dr/.test(out.output), 'stop never leaves a scroll region behind');
+}
+
+
+console.log('\n[7k] PinnedFooter input history: Up/Down are classic (bash), not prefix search');
+{
+	const out = new FakeStream();
+	out.rows = 24;
+	out.columns = 80;
+	const input = new (class extends EventEmitter {
+		isTTY = true;
+		isRaw = false;
+		setRawMode(m: boolean): this { this.isRaw = m; return this; }
+		resume(): this { return this; }
+		pause(): this { return this; }
+	})();
+	const footer = new PinnedFooter({ out: out as any, input: input as any });
+	footer.start();
+
+	// A submitted line becomes a history entry; typing then Up recalls it.
+	(footer as any)._rememberLine('/mode');
+	(footer.rl as any).line = 'hello';
+	(footer.rl as any).cursor = 5;
+	(footer as any)._onKeypress({ name: 'up' });
+	eq((footer.rl as any).line, '/mode', 'Up recalls the submitted line even with text typed (readline would prefix-search)');
+	eq((footer as any)._inputText, '/mode', 'the footer input mirrors the recalled line');
+
+	// Down goes back to what was being typed.
+	(footer as any)._onKeypress({ name: 'down' });
+	eq((footer.rl as any).line, 'hello', 'Down returns to the draft text');
+
+	// Up twice walks further back, Down walks forward again.
+	(footer as any)._rememberLine('second');
+	(footer.rl as any).line = '';
+	(footer as any)._onKeypress({ name: 'up' });
+	eq((footer.rl as any).line, 'second', 'Up recalls the newest entry first');
+	(footer as any)._onKeypress({ name: 'up' });
+	eq((footer.rl as any).line, '/mode', 'Up again walks to the older entry');
+	(footer as any)._onKeypress({ name: 'down' });
+	eq((footer.rl as any).line, 'second', 'Down walks forward again');
+
+	// A modifier or a different key is not history navigation.
+	(footer.rl as any).line = 'typed';
+	(footer as any)._onKeypress({ name: 'up', ctrl: true });
+	eq((footer.rl as any).line, 'typed', 'Ctrl+Up is not history navigation');
+	footer.dispose();
 }
 
 console.log('\n[10d] AgentSessionManager persists the multi-agent run state');

@@ -152,8 +152,17 @@ export interface IMultiAgentWorkState {
 	readonly status: 'pending' | 'approved' | 'rejected' | 'failed';
 	readonly workerName?: string;
 	readonly rounds?: number;
-	/** Patch file exported by the finalize step (target `none`). */
+	/** Patch file exported by the finalize/rejected step (target `none`). */
 	readonly patchFile?: string;
+	/** Last review round verdicts, e.g. `agent-2 +1: ok | agent-3 -1: no test`. */
+	readonly verdicts?: string;
+	/**
+	 * Tail of the finalize answer: WHY the finalize failed.
+	 *
+	 * Without it a failed run only recorded `error=CI failed` and the worker's
+	 * own report was thrown away with the disposed worktree.
+	 */
+	readonly finalizeSummary?: string;
 	readonly error?: string;
 }
 

@@ -13,6 +13,7 @@ import {
 	ITuiState,
 	renderScreen,
 } from 'vs/workbench/contrib/agent/common/agentMultiAgentTui';
+import { markTerminalOwned } from './terminalState';
 
 export interface IMultiAgentTuiOptions {
 	/** Enable the split-screen UI (only takes effect on a TTY). */
@@ -113,6 +114,7 @@ export class MultiAgentTui {
 	start(): void {
 		if (!this.enabled || this._started) return;
 		this._started = true;
+		markTerminalOwned(true);
 		// Alternate screen + hidden cursor: the normal scrollback is untouched.
 		this._out.write('\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H');
 		this._resizeHandler = () => this._render();
@@ -173,9 +175,16 @@ export class MultiAgentTui {
 				try { this._input.setRawMode(true); } catch { /* best effort */ }
 			}
 			this._prevRaw = false;
+			// `rl.close()` also PAUSES the shared stdin stream (readline's
+			// close() → pause() → input.pause()). Without resuming it the owner
+			// that handed the terminal over (the REPL footer's readline) never
+			// receives another keypress: the prompt is on screen but Enter does
+			// nothing, and with nothing else ref'd node exits right after the run.
+			try { this._input.resume(); } catch { /* best effort */ }
 		}
 		// Restore cursor + main screen buffer.
 		this._out.write('\x1b[?25h\x1b[?1049l');
+		markTerminalOwned(false);
 	}
 
 	/** Append a log line to one agent's pane (or the plain fallback). */

@@ -31,8 +31,15 @@ const ok = (cond, msg) => {
 	if (!cond) failed++;
 };
 
-/** Mock LLM: work → write_file + summary, review → +1, finalize → done. */
-function startMock({ edit, vote = 1 }) {
+/**
+ * Mock LLM: work → write_file (+ optional commit) + summary, review → +1,
+ * finalize → done.
+ *
+ * `commit`: the worker commits its change inside the worktree (what the real
+ * worker did in session_1798521883223_hnuj9u — `git diff HEAD` is then empty).
+ * `finalizeText`: what the finalize answer says.
+ */
+function startMock({ edit, vote = 1, commit = false, finalizeText }) {
 	const server = http.createServer((req, res) => {
 		let raw = '';
 		req.on('data', c => { raw += c; });
@@ -51,7 +58,7 @@ function startMock({ edit, vote = 1 }) {
 				}));
 			};
 			if (prompt.includes('## Finalize')) {
-				reply({ role: 'assistant', content: 'Finalized. Changed foo.txt and verified it.' });
+				reply({ role: 'assistant', content: finalizeText || 'Finalized. Changed foo.txt and verified it.' });
 				return;
 			}
 			if (prompt.includes('VOTE:')) {
@@ -63,8 +70,28 @@ function startMock({ edit, vote = 1 }) {
 				});
 				return;
 			}
-			// Work prompt: edit once, then summarize.
+			// Work prompt: edit once, then (optionally) commit, then summarize.
 			if (last.role === 'tool') {
+				const toolText = String(last.content || '');
+				if (commit && !toolText.includes('worker commit')) {
+					const m = /Your isolated workspace: (.+)/.exec(prompt);
+					const ws = m ? m[1].trim() : process.cwd();
+					reply({
+						role: 'assistant',
+						content: '',
+						tool_calls: [{
+							id: 'call_2',
+							type: 'function',
+							function: {
+								name: 'run_terminal',
+								arguments: JSON.stringify({
+									command: `git -C "${ws}" add -A && git -C "${ws}" -c user.email=t@e.com -c user.name=t commit -m "worker commit"`,
+								}),
+							},
+						}],
+					});
+					return;
+				}
 				reply({ role: 'assistant', content: 'Changed foo.txt to the fixed content and verified it.' });
 				return;
 			}
@@ -232,6 +259,51 @@ async function main() {
 		ok(r2.out.includes('Resumed multi-agent session'), 'resume reports the resumed session');
 		ok(/APPROVED work-1/.test(r2.out), 'the pending work is re-run and approved');
 		ok(fs.existsSync(path.join(iso, 'patches', 'work-1.patch')), 'the resumed run exports the patch');
+
+		// A rejected work still leaves its patch behind (the -1 path must not
+		// throw the worker's change away).
+		const rejectedPatch = path.join(iso, 'patches', 'work-1.patch');
+		ok(fs.existsSync(rejectedPatch), 'a rejected work exports its patch before the worktree is disposed');
+	}
+
+	// ---- E: the worker COMMITS its change — the patch must still be exported ----
+	// Regression (session_1798521883223_hnuj9u): the worker committed on a branch
+	// inside its worktree, `git diff HEAD` was empty, reviewers saw no diff and
+	// finalize failed with "no changes in the isolated workspace".
+	console.log('\n[E] worker commits its work → the patch is still exported');
+	{
+		const repo = makeRepo();
+		const home = makeHome();
+		const iso = path.join(repo, '..', `ma-iso-commit-${Date.now()}`);
+		const server = await startMock({ edit: true, commit: true });
+		const r = await runCli({ repo, port: server.address().port, home, args: ['--no-tui', '--isolation-root', iso, 'fix foo'] });
+		server.close();
+		ok(r.code === 0, `exit code 0 (got ${r.code})`);
+		ok(/APPROVED work-1/.test(r.out), 'work-1 is approved even though the worker committed');
+		const patchFile = path.join(iso, 'patches', 'work-1.patch');
+		ok(fs.existsSync(patchFile), 'the committed change is exported as a patch');
+		if (fs.existsSync(patchFile)) {
+			ok(fs.readFileSync(patchFile, 'utf-8').includes('+fixed'), 'the patch carries the committed edit');
+		}
+	}
+
+	// ---- F: a local test tally in the finalize answer is NOT "CI failed" ----
+	// Regression (session_1798521883223_hnuj9u): `error=CI failed` on a
+	// `target: none` work whose finalize answer reported its own pytest tally.
+	console.log('\n[F] finalize answer with a local pytest tally is not a CI failure');
+	{
+		const repo = makeRepo();
+		const home = makeHome();
+		const iso = path.join(repo, '..', `ma-iso-tally-${Date.now()}`);
+		const server = await startMock({
+			edit: true,
+			finalizeText: 'Verification check: pytest 40 passed, 3 failed (flaky), then all passed.',
+		});
+		const r = await runCli({ repo, port: server.address().port, home, args: ['--no-tui', '--isolation-root', iso, 'fix foo'] });
+		server.close();
+		ok(r.code === 0, `exit code 0 (got ${r.code})`);
+		ok(/APPROVED work-1/.test(r.out), 'work-1 is approved (no false CI failure)');
+		ok(!r.out.includes('CI failed'), 'the false "CI failed" error is gone');
 	}
 
 	console.log('');

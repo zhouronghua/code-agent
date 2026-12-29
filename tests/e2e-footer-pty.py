@@ -32,6 +32,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REQUESTS = []
 LOCK = threading.Lock()
 SLOW_SECONDS = 6
+# Text the mock returns; tests can swap it (e.g. a many-line answer).
+CONTENT = 'MOCK_OK'
 
 
 def free_port():
@@ -58,7 +60,7 @@ class Handler(BaseHTTPRequestHandler):
         resp = {
             "id": "chatcmpl-mock", "object": "chat.completion", "created": 0,
             "model": body.get("model", "mock"),
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "MOCK_OK"},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": CONTENT},
                          "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
@@ -100,9 +102,14 @@ class Screen:
         self.alt = False
         self.main_grid = None
         self.main_cursor = (0, 0)
+        # Lines that scrolled off the top of a full-screen region = scrollback,
+        # which is what the mouse wheel scrolls through.
+        self.scrollback = []
 
     def _scroll_up(self):
         """Scroll the scroll region up by one line."""
+        if self.top == 0:
+            self.scrollback.append(''.join(self.grid[0]).rstrip())
         for row in range(self.top, self.bottom):
             self.grid[row] = self.grid[row + 1]
         self.grid[self.bottom] = [' '] * self.cols
@@ -265,6 +272,7 @@ def run_session(port, script, wait=14.0, cols=100, rows=30):
 
     screen = Screen(cols, rows)
     snapshots = []
+    raw = []
 
     def feed():
         for delay, data in script:
@@ -286,7 +294,9 @@ def run_session(port, script, wait=14.0, cols=100, rows=30):
                 break
             if not d:
                 break
-            screen.feed(d.decode('utf-8', 'replace'))
+            text = d.decode('utf-8', 'replace')
+            raw.append(text)
+            screen.feed(text)
             snapshots.append((time.time(), screen.last_line(), screen.dump()))
     try:
         os.write(fd, b'exit\r')
@@ -298,6 +308,7 @@ def run_session(port, script, wait=14.0, cols=100, rows=30):
         os.waitpid(pid, 0)
     except OSError:
         pass
+    screen.raw = ''.join(raw)
     return screen, snapshots
 
 
@@ -350,6 +361,55 @@ def main():
     final_last = screen.last_line()
     check('Agent' in final_last or '>' in final_last,
           'the last row is still the footer at the end of the session', final_last[:80])
+
+    # -----------------------------------------------------------------------
+    print('\n' + '=' * 78)
+    print('TEST: output scrolls into the terminal scrollback (mouse wheel history)')
+    print('=' * 78)
+    # Regression: the footer used to confine output to a DECSTBM scroll region
+    # (`ESC [ 1 ; rows-1 r`). Terminals discard lines scrolled out of a region,
+    # so the scrollback stayed empty: the mouse wheel could only ever show the
+    # last page. Output must scroll normally and keep every line.
+    global CONTENT
+    CONTENT = '\n'.join(f'OUT_LINE_{i:02d}' for i in range(60))
+    screen2, snaps2 = run_session(port, [(3.0, b'PRINT_A_LOT\r')], wait=14)
+    raw = getattr(screen2, 'raw', '')
+    check(not re.search(r'\x1b\[1;\d+r', raw),
+          'no DECSTBM scroll region is set (a region makes the terminal drop scrollback)')
+    lines = [l for l in screen2.scrollback if l.strip()]
+    check(any('OUT_LINE_00' in l for l in lines),
+          'the first agent output line reached the scrollback (mouse wheel shows it)',
+          f'scrollback={len(lines)} lines')
+    check(any('OUT_LINE_10' in l for l in lines),
+          'middle output lines reached the scrollback',
+          f'scrollback sample={lines[:3]}')
+    check('\x1b[?25h' in raw, 'the footer shows the cursor (typing caret visible)')
+    last2 = screen2.last_line()
+    check('Agent' in last2 or '>' in last2, 'the footer is still the last row', last2[:80])
+
+    # -----------------------------------------------------------------------
+    print('\n' + '=' * 78)
+    print('TEST: Up/Down walk the input history (bash semantics) and the caret is visible')
+    print('=' * 78)
+    # Regression: Node's readline treats Up as a prefix-filtered search, so with
+    # text already typed Up showed nothing at all ("keyboard up/down does not
+    # show the input history"). Up must always recall the previous line; Down
+    # must come back to what was being typed.
+    CONTENT = 'MOCK_OK'
+    screen3, snaps3 = run_session(port, [
+        (2.5, b'/mode\r'),      # a submitted line → history entry
+        (0.6, b'hello'),        # type without submitting
+        (0.6, b'\x1b[A'),       # Up → recall '/mode'
+        (0.6, b'\x1b[B'),       # Down → back to the draft 'hello'
+    ], wait=9)
+    texts = [last for _, last, _ in snaps3]
+    check(any('/mode' in t and '>' in t for t in texts), 'Up recalls the submitted line', f'{texts[-3:]}')
+    check(any('hello' in t for t in texts), 'Down returns to the text that was being typed', f'{texts[-3:]}')
+    raw3 = getattr(screen3, 'raw', '')
+    # The caret is parked on the footer row after every render (`ESC [ 24 ; N H`)
+    # and the cursor is explicitly shown.
+    check('\x1b[?25h' in raw3, 'the typing caret is shown (?25h)')
+    check(re.search(r'\x1b\[%d;\d+H' % 30, raw3) is not None, 'the caret is positioned on the footer row')
 
     print()
     print('=' * 78)

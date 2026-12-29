@@ -18,6 +18,7 @@ import json
 import os
 import pty
 import select
+import signal
 import socket
 import sys
 import tempfile
@@ -74,8 +75,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def start_server():
-    global PORT
+def start_server(delay=None):
+    global PORT, MOCK_DELAY
+    if delay is not None:
+        MOCK_DELAY = delay
     PORT = free_port()
     srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -262,6 +265,144 @@ def run_repl_session(action, action_delay=6.0, wait=16.0):
     }
 
 
+def _spawn_env(home):
+    return {
+        'LLM_PROVIDER': 'openai',
+        'LLM_MODEL': 'mock-model',
+        'OPENAI_API_KEY': 'mock-key',
+        'LLM_API_BASE': f'http://127.0.0.1:{PORT}/v1',
+        'TERM': 'xterm-256color',
+        'NO_COLOR': '1',
+        'AGENT_HOME': home,
+        'HOME': home,
+        'PATH': os.environ['PATH'],
+    }
+
+
+def run_repl_followup(follow_up_line, wait=45.0):
+    """REPL → multi-agent task → the TUI hands the screen back → type a command.
+
+    The follow-up line is only accepted when the TUI's `readline.close()` did
+    not leave the shared stdin paused, and when the footer still owns raw mode.
+    """
+    home = make_agent_home()
+    env = _spawn_env(home)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe('node', ['node', os.environ.get('CLI_JS', 'build/agent-cli.js'),
+                                '--memory', 'off', '--tracing', 'off'], env)
+        except Exception:
+            os._exit(127)
+
+    chunks = []
+    start = time.time()
+    sent_task = False
+    sent_followup = False
+    followup_at = None
+    still_alive = False
+    term = None
+    while time.time() - start < wait:
+        elapsed = time.time() - start
+        if not sent_task and elapsed >= 4.0:
+            try:
+                os.write(fd, b'do a thing\r')
+            except OSError:
+                pass
+            sent_task = True
+        text = b''.join(chunks).decode('utf-8', 'replace')
+        # The multi-agent run is over once the results block was printed.
+        if sent_task and not sent_followup and 'Multi-Agent Results' in text:
+            try:
+                os.write(fd, follow_up_line if isinstance(follow_up_line, bytes) else follow_up_line.encode())
+            except OSError:
+                pass
+            sent_followup = True
+            followup_at = time.time()
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                d = os.read(fd, 65536)
+            except OSError:
+                break
+            if not d:
+                break
+            chunks.append(d)
+        if sent_followup and followup_at and time.time() - followup_at >= 3.0:
+            term = termios_flags(fd)
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            still_alive = wpid == 0
+            break
+    text = b''.join(chunks).decode('utf-8', 'replace')
+    # `/help` prints the "Commands" header — only reachable if the REPL read the line.
+    reply_seen = 'Commands' in text.split('Multi-Agent Results')[-1]
+    try:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+    return {
+        'reply_seen': reply_seen,
+        'still_alive': still_alive,
+        'termios': term,
+        'tail': text[-300:].replace('\x1b', '<ESC>'),
+    }
+
+
+def run_session_signal(sig, wait=12.0):
+    """Start a one-shot multi-agent run (slow mock LLM), signal it, keep the output."""
+    home = make_agent_home()
+    env = _spawn_env(home)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe('node', ['node', os.environ.get('CLI_JS', 'build/agent-cli.js'),
+                                '--memory', 'off', '--tracing', 'off', 'do a thing'], env)
+        except Exception:
+            os._exit(127)
+    chunks = []
+    start = time.time()
+    sent = False
+    while time.time() - start < wait:
+        if not sent and time.time() - start >= 2.0:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+            sent = True
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                d = os.read(fd, 65536)
+            except OSError:
+                break
+            if not d:
+                break
+            chunks.append(d)
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            # Drain whatever is left in the pty.
+            deadline = time.time() + 0.5
+            while time.time() < deadline:
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if not r:
+                    continue
+                try:
+                    d = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not d:
+                    break
+                chunks.append(d)
+            break
+    try:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+    except OSError:
+        pass
+    return {'out': b''.join(chunks).decode('utf-8', 'replace')}
+
+
 FAILS = []
 
 
@@ -341,6 +482,37 @@ def main():
     check(bool(t) and not t['ECHO'] and not t['ICANON'],
           'raw mode is restored for the REPL footer (no tty echo)',
           f"termios={t}")
+
+    print('\n' + '=' * 78)
+    print('TEST 5: the REPL keeps accepting input after the multi-agent TUI')
+    print('=' * 78)
+    # A fast mock: this run has to finish all the way through review + finalize.
+    start_server(0.2)
+    # Regression: the TUI's readline.close() PAUSES the shared stdin stream. The
+    # REPL footer's readline then never got another keypress: the prompt was on
+    # screen but Enter did nothing, and node exited as soon as the event loop
+    # drained (session session_1798521883223_hnuj9u).
+    r = run_repl_followup(b'/help\r')
+    check(r['reply_seen'], 'the REPL answers a command typed after the multi-agent run',
+          f"out tail={r['tail']!r}")
+    check(r['still_alive'], 'the CLI is still running after the multi-agent run')
+    t = r['termios']
+    check(bool(t) and not t['ECHO'] and not t['ICANON'],
+          'the footer is still in raw mode (Enter reaches readline, not the tty)',
+          f"termios={t}")
+
+    print('\n' + '=' * 78)
+    print('TEST 6: a signal while the TUI owns the terminal restores the shell context')
+    print('=' * 78)
+    start_server(25.0)
+    # Regression: node runs no `exit` handlers for a signal-terminated process,
+    # so SIGTERM left the alternate screen up, the cursor hidden and the DECSTBM
+    # scroll region behind — pressing Enter in the shell stopped making newlines.
+    r = run_session_signal(signal.SIGTERM)
+    out = r['out']
+    check('\x1b[?1049l' in out, 'alternate screen is left on SIGTERM')
+    check('\x1b[?25h' in out, 'cursor is shown again on SIGTERM')
+    check('\x1b[r' in out, 'the scroll region is reset on SIGTERM (Enter newlines again)', f"tail={out[-160:]!r}")
 
     print('\n' + '=' * 78)
     if FAILS:

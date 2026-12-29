@@ -105,6 +105,7 @@ import {
 import { AgentLoopSlotRunner } from './multiAgentRunner';
 import { MultiAgentTui } from './multiAgentTui';
 import { PinnedFooter } from './pinnedFooter';
+import { installTerminalRestore, installSignalTerminalRestore } from './terminalState';
 import { formatFooterStatus } from '../../src/vs/workbench/contrib/agent/common/agentFooter';
 
 const C = {
@@ -113,6 +114,12 @@ const C = {
 	blue: '\x1b[34m', cyan: '\x1b[36m', gray: '\x1b[90m',
 	magenta: '\x1b[35m',
 };
+
+/** Render a possibly multi-line snippet on one line for log output. */
+function oneLineText(text: string, max = 100): string {
+	const flat = (text || '').replace(/\s*\r?\n\s*/g, ' \u23ce ').trim();
+	return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+}
 
 /**
  * Bare words (and their slash forms) that terminate the REPL.
@@ -1635,6 +1642,13 @@ function printMultiAgentResult(result: IMultiAgentResult): void {
 		if (r.finalize?.patchUrl) console.log(`    ${C.dim}patch: ${r.finalize.patchUrl}${C.reset}`);
 		if (r.finalize?.mrUrl) console.log(`    ${C.dim}mr: ${r.finalize.mrUrl}${C.reset}`);
 		if (r.finalize?.ciStatus) console.log(`    ${C.dim}ci: ${r.finalize.ciStatus}${C.reset}`);
+		// A rejected work still exports its patch: say where it is.
+		if (!r.finalize?.patchFile && r.patchFile) console.log(`    ${C.dim}patch: ${r.patchFile}${C.reset}`);
+		if (r.status === 'rejected') {
+			for (const v of r.verdicts.filter(v => v.round === r.rounds && v.vote < 0)) {
+				console.log(`    ${C.yellow}-1 ${v.reviewerName}: ${oneLineText(v.reason, 200)}${C.reset}`);
+			}
+		}
 		if (r.error) console.log(`    ${C.red}error: ${r.error}${C.reset}`);
 	}
 }
@@ -1808,8 +1822,11 @@ async function runMultiAgentMode(
 					id: `ma-${sessionId}-assistant`,
 					role: MessageRole.Assistant,
 					content: state.works.map(w => `${w.id}: ${w.status}`
+						+ (w.rounds ? ` rounds=${w.rounds}` : '')
 						+ (w.patchFile ? ` patch=${w.patchFile}` : '')
-						+ (w.error ? ` error=${w.error}` : '')).join('\n'),
+						+ (w.error ? ` error=${w.error}` : '')
+						+ (w.verdicts ? `\n    verdicts: ${w.verdicts}` : '')
+						+ (w.finalizeSummary ? `\n    finalize: ${w.finalizeSummary}` : '')).join('\n'),
 					timestamp: Date.now(),
 				},
 			];
@@ -1869,6 +1886,9 @@ async function runMultiAgentMode(
 						...cur,
 						status: event.result.success ? 'approved' : 'failed',
 						patchFile: event.result.patchFile ?? cur.patchFile,
+						finalizeSummary: event.result.summary
+							? oneLineText(event.result.summary, 1200)
+							: cur.finalizeSummary,
 						error: event.result.error,
 					});
 				}
@@ -1878,12 +1898,22 @@ async function runMultiAgentMode(
 				for (const r of event.results) {
 					const cur = workStates.get(r.work.id);
 					if (!cur) continue;
+					// Keep the last round's verdicts: they are the reason a work was
+					// rejected, and they were previously dropped with the worktree.
+					const lastVerdicts = r.verdicts
+						.filter(v => v.round === r.rounds)
+						.map(v => `${v.reviewerName} ${v.vote > 0 ? '+1' : '-1'}: ${oneLineText(v.reason, 300)}`)
+						.join(' | ');
 					workStates.set(r.work.id, {
 						...cur,
 						status: r.status,
 						workerName: r.workerName,
 						rounds: r.rounds,
-						patchFile: r.finalize?.patchFile ?? cur.patchFile,
+						patchFile: r.finalize?.patchFile ?? r.patchFile ?? cur.patchFile,
+						verdicts: lastVerdicts || cur.verdicts,
+						finalizeSummary: r.finalize?.summary
+							? oneLineText(r.finalize.summary, 1200)
+							: cur.finalizeSummary,
 						error: r.error,
 					});
 				}
@@ -2249,6 +2279,13 @@ function readPipedStdin(): string | undefined {
 async function main() {
 	const opts = parseArgs();
 
+	// The footer / multi-agent TUI own the terminal (DECSTBM scroll region, raw
+	// mode, alternate screen). Any exit that skips their dispose() — Ctrl+C,
+	// holdExit()'s backstop, a fatal error, or node draining the event loop —
+	// must still hand the shell back a working terminal, otherwise Enter stops
+	// producing a newline after the run (session session_1798521883223_hnuj9u).
+	installTerminalRestore();
+
 	// --cwd: change directory before any service resolves paths (cron-friendly).
 	if (opts.cwd) {
 		try { process.chdir(expandHomePath(opts.cwd)); }
@@ -2498,6 +2535,11 @@ async function main() {
 	// Resolved from LANGFUSE_* env vars / config.yaml `tracing:` / --tracing.
 	// Runs for every execution mode, but not for the info-only commands above.
 	await setupTracing(AGENT_VERSION, opts.tracing);
+	// AFTER setupTracing: its own SIGINT/SIGTERM handler (when tracing is on)
+	// flushes spans then calls process.exit(), which fires the `exit` hook this
+	// one installs. When tracing is off there is no handler at all → we restore
+	// the terminal and exit with the conventional code ourselves.
+	installSignalTerminalRestore();
 
 	// Multi-agent is the DEFAULT: a single task still gets three agents — one
 	// works, the other two review its changes independently. `--no-multi-agent`
@@ -2763,10 +2805,7 @@ async function main() {
 	};
 
 	/** Render a possibly multi-line snippet on one line for log output. */
-	const oneLine = (text: string, max = 100): string => {
-		const flat = text.replace(/\s*\r?\n\s*/g, ' \u23ce ').trim();
-		return flat.length > max ? `${flat.slice(0, max)}...` : flat;
-	};
+	const oneLine = (text: string, max = 100): string => oneLineText(text, max);
 
 	/** Open a `/btw` multi-line hint block and explain how to close it. */
 	const beginBtwCompose = () => {

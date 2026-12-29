@@ -72,6 +72,23 @@ normally), while a run started from the REPL leaves raw mode ON for the pinned
 footer. While the TUI owns the screen the REPL's readline ignores `line` /
 `SIGINT`, so Ctrl+C cancels the run instead of killing the REPL.
 
+Three details that used to leave the shell broken:
+
+* `readline.close()` **pauses** the shared stdin stream. Without resuming it the
+  owner (the REPL footer's readline) never got another keypress — the prompt was
+  on screen but Enter did nothing — and node exited as soon as the event loop
+  drained. `stop()` now resumes the input.
+* Node runs **no** `exit` handlers for a signal-terminated process, and with
+  tracing off nothing installed a SIGINT/SIGTERM handler, so `kill` (or Ctrl+C
+  on a cooked terminal) left the alternate screen up, the cursor hidden and the
+  footer's scroll region set (Enter stopped producing newlines in the shell).
+  `terminalState.ts` installs both an `exit` hook and signal handlers that leave
+  the alternate screen, reset the scroll region and show the cursor.
+* Output is **not** confined to a DECSTBM scroll region any more: terminals
+  discard lines scrolled out of a region, so the scrollback was empty and the
+  mouse wheel could only show the last page. Output scrolls normally now, and
+  Up/Down walk the input history (bash semantics).
+
 **Session id**: every run owns a session in the normal session store. Its id is
 printed at start and again on exit (including Ctrl+C / `exit`):
 

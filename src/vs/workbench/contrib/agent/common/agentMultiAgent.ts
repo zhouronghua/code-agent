@@ -132,6 +132,8 @@ export class AgentEnvironment {
 	private _containerName?: string;
 	private _prepared = false;
 	private _worktreeCreated = false;
+	/** Commit the workspace started from (`git rev-parse HEAD` at prepare time). */
+	private _baseCommit?: string;
 
 	constructor(slotIndex: number, private readonly _spec: IIsolationSpec) {
 		this.slotIndex = slotIndex;
@@ -146,6 +148,17 @@ export class AgentEnvironment {
 
 	get containerName(): string | undefined {
 		return this._containerName;
+	}
+
+	/**
+	 * Commit the slot workspace was created from, or undefined for a non-git
+	 * workspace. The reviewer diff and the exported patch are taken against this
+	 * commit: a worker that commits (or branches) inside its worktree would
+	 * otherwise show "no diff" and lose its patch (`git diff HEAD` is empty once
+	 * the change is committed).
+	 */
+	get baseCommit(): string | undefined {
+		return this._baseCommit;
 	}
 
 	async prepare(): Promise<void> {
@@ -171,7 +184,16 @@ export class AgentEnvironment {
 		fs.mkdirSync(nodePath.join(this.workspaceDir, '.agent-home'), { recursive: true });
 		fs.mkdirSync(nodePath.join(this.workspaceDir, '.tmp'), { recursive: true });
 		fs.mkdirSync(nodePath.join(this.workspaceDir, '.cache', 'triton'), { recursive: true });
+		this._baseCommit = this._resolveBaseCommit();
 		this._prepared = true;
+	}
+
+	/** The workspace's starting commit (undefined when it is not a git repo). */
+	private _resolveBaseCommit(): string | undefined {
+		const res = spawnSync('git', ['-C', this.workspaceDir, 'rev-parse', 'HEAD'], { encoding: 'utf-8' });
+		if (res.status !== 0) return undefined;
+		const sha = (res.stdout || '').trim();
+		return /^[0-9a-f]{7,}$/i.test(sha) ? sha : undefined;
 	}
 
 	/**
@@ -390,6 +412,15 @@ export interface IAgentSlotRunner {
 	review(work: IWorkItem, output: IWorkOutput): Promise<IReviewDecision>;
 	/** Finalize an approved work (Gerrit patch / Gitee MR + CI). */
 	finalize(work: IWorkItem, output: IWorkOutput): Promise<IFinalizeResult>;
+	/**
+	 * Export the current workspace patch without finalizing.
+	 *
+	 * Called when a work ends REJECTED (reviewers kept voting -1): the -1 path
+	 * must not throw the worker's change away, otherwise the next iteration has
+	 * nothing to apply/compare and the patch only lives in the throwaway
+	 * worktree.
+	 */
+	exportPatch?(work: IWorkItem): Promise<string | undefined>;
 	dispose(): void;
 }
 
@@ -490,6 +521,8 @@ export interface IWorkResult {
 	readonly verdicts: readonly IReviewVerdict[];
 	readonly output?: IWorkOutput;
 	readonly finalize?: IFinalizeResult;
+	/** Patch exported from the workspace even when the work was not approved. */
+	readonly patchFile?: string;
 	readonly error?: string;
 }
 
@@ -710,9 +743,13 @@ export class MultiAgentOrchestrator {
 		}
 
 		if (!approved) {
+			// Keep the worker's change: a rejected work still produced a patch,
+			// and the next iteration (or the user) needs it on disk. Without this
+			// the diff only lived in the throwaway worktree.
+			const patchFile = await this._exportRejectedPatch(worker, work, locks);
 			return {
 				work, workerSlot: worker.index, workerName: worker.name,
-				status: 'rejected', rounds, verdicts, output,
+				status: 'rejected', rounds, verdicts, output, patchFile,
 				// Surface the worker's own error (e.g. an LLM/API failure) on the
 				// result: without this the rejection looks like a pure review
 				// verdict and the real cause is only buried in `output.error`.
@@ -739,6 +776,28 @@ export class MultiAgentOrchestrator {
 			rounds, verdicts, output, finalize,
 			error: finalize.success ? undefined : finalize.error,
 		};
+	}
+
+	/**
+	 * Best-effort patch export for a work that was NOT approved.
+	 *
+	 * Reviewers voted -1 (the worker's patch needs more work) or the run was
+	 * cancelled: the workspace is about to be disposed, so the change has to be
+	 * written out first or it is gone forever.
+	 */
+	private async _exportRejectedPatch(
+		worker: IAgentSlot,
+		work: IWorkItem,
+		locks: readonly SlotLock[],
+	): Promise<string | undefined> {
+		try {
+			return await locks[worker.index].run(async () => {
+				const patchFile = await worker.runner.exportPatch?.(work);
+				return patchFile || undefined;
+			});
+		} catch {
+			return undefined;
+		}
 	}
 
 	private _emit(event: IMultiAgentEvent): void {
