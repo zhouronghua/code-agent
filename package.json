@@ -1,6 +1,6 @@
 {
   "name": "@zhouronghua/code-agent",
-  "version": "0.3.106",
+  "version": "0.3.107",
   "publishConfig": {
     "registry": "https://npm.pkg.github.com"
   },
@@ -69,6 +69,7 @@
     "test:tool-arguments": "esbuild tests/tool-arguments.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/tool-arguments.test.mjs --tsconfig=tsconfig.json && node build/tool-arguments.test.mjs",
     "test:e2e-batch": "node tests/e2e-batch-exit.mjs",
     "test:e2e-multi-agent-patch": "node tests/e2e-multi-agent-patch.mjs",
+    "test:e2e-workspace": "node tests/e2e-workspace.mjs",
     "test:e2e-footer-pty": "python3 tests/e2e-footer-pty.py",
     "test:e2e-multi-agent-pty": "python3 tests/e2e-multi-agent-exit-pty.py",
     "test:session-cwd": "esbuild tests/session-cwd-resume.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/session-cwd-resume.test.mjs --tsconfig=tsconfig.json && node build/session-cwd-resume.test.mjs",
@@ -82,9 +83,10 @@
     "test:terminal-tree": "esbuild tests/terminal-tree-kill.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/terminal-tree-kill.test.mjs --tsconfig=tsconfig.json && node build/terminal-tree-kill.test.mjs",
     "test:mcp-deadlines": "esbuild tests/mcp-deadlines.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/mcp-deadlines.test.mjs --tsconfig=tsconfig.json && node build/mcp-deadlines.test.mjs",
     "test:multi-agent": "esbuild tests/multi-agent.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/multi-agent.test.mjs --tsconfig=tsconfig.json && node build/multi-agent.test.mjs",
+    "test:workspace": "esbuild tests/workspace.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/workspace.test.mjs --tsconfig=tsconfig.json && node build/workspace.test.mjs",
     "test:footer": "esbuild tests/footer.test.ts --bundle --platform=node --target=node18 --format=esm --outfile=build/footer.test.mjs --tsconfig=tsconfig.json && node build/footer.test.mjs",
     "test:e2e-anthropic": "node tests/e2e-anthropic-cache.mjs",
-    "test": "npm run test:model-switch && npm run test:agent-home && npm run test:storage-mock && npm run test:tracing && npm run test:self-improve && npm run test:harness && npm run test:btw && npm run test:pairing && npm run test:memory-workspace && npm run test:diff && npm run test:repl && npm run test:multiline && npm run test:attachments && npm run test:clipboard && npm run test:btw-undo && npm run test:progress-guard && npm run test:dod-guard && npm run test:promise-guard && npm run test:loop-regression && npm run test:retention && npm run test:todo && npm run test:todo-reminder && npm run test:tool-arguments && npm run test:session-cwd && npm run test:fallback-limits && npm run test:fallback-stuck && npm run test:upstream-403 && npm run test:e2e-batch && npm run test:e2e-multi-agent-patch && npm run test:search && npm run test:file-search && npm run test:cli-stdin && npm run test:file-tools && npm run test:terminal-tree && npm run test:mcp-deadlines && npm run test:multi-agent && npm run test:footer",
+    "test": "npm run test:model-switch && npm run test:agent-home && npm run test:storage-mock && npm run test:tracing && npm run test:self-improve && npm run test:harness && npm run test:btw && npm run test:pairing && npm run test:memory-workspace && npm run test:diff && npm run test:repl && npm run test:multiline && npm run test:attachments && npm run test:clipboard && npm run test:btw-undo && npm run test:progress-guard && npm run test:dod-guard && npm run test:promise-guard && npm run test:loop-regression && npm run test:retention && npm run test:todo && npm run test:todo-reminder && npm run test:tool-arguments && npm run test:session-cwd && npm run test:fallback-limits && npm run test:fallback-stuck && npm run test:upstream-403 && npm run test:e2e-batch && npm run test:e2e-multi-agent-patch && npm run test:search && npm run test:file-search && npm run test:cli-stdin && npm run test:file-tools && npm run test:terminal-tree && npm run test:mcp-deadlines && npm run test:multi-agent && npm run test:footer && npm run test:workspace && npm run test:e2e-workspace",
     "clean": "rm -rf build",
     "pack": "npm run build:release && npm pack",
     "prepack": "node scripts/check-package-deps.mjs",
@@ -108,6 +110,7 @@
     "docs/portable-binary.md",
     "docs/terminal-attachments.md",
     "docs/multi-agent.md",
+    "docs/workspace-isolation.md",
     "USAGE.md"
   ],
   "engines": {

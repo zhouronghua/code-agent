@@ -464,6 +464,29 @@ REPL 命令：
 - `/btw cancel` -- 取消当前正在执行的工具调用（长构建 / poll 等）
 - `exit` / `quit` -- 退出
 
+#### 每次改代码都在独立工作区里做（per-run workspace，默认开）
+
+**每次运行都会先把当前仓库 clone 一份到独立工作区**，agent 的读写 / 搜索 / 终端工具
+都以工作区为工作目录，修改、编译、测试全在工作区里做；**你启动时所在的仓库目录不会被写**，
+所以多个 agent（或同一仓库的多次运行）不会互相踩工作树 / index / 构建产物。
+
+```
+~/.agents/workspaces/<repo>-<hash>/<YYYYMMDD-HHMMSS>-<rand6>/   ← 本次运行的工作区
+~/.agents/workspaces/<repo>-<hash>/patches/<工作区名>.patch      ← 退出时导出的 diff
+```
+
+- 启动时打印 `[WORKSPACE] run: clone of <原仓库>` + 工作区路径 + 起始 commit；
+  退出时打印工作区路径、patch 路径，以及 `git -C <原仓库> apply <patch>` 一行命令。
+- **未提交的改动会带进工作区**（tracked diff 用 `git apply`，未忽略的 untracked 文件逐个
+  复制；搬不过去的会明确打印 `not carried: …`）。原仓库自己的未提交状态原样保留。
+- 开关：`--no-workspace`（就地运行，旧行为）、`--workspace worktree`（用 worktree 代替
+  clone）、`--workspace-root <dir>`（换根目录）；`config.yaml` 里是 `workspace:` 段
+  （`enabled` / `mode` / `root_dir` / `carry_dirty` / `keep`）。
+- 非 git 目录没有可 clone 的东西 → 打印 `not a git repo — running in place`，就地运行。
+- 共享记忆的 L1 作用域、会话归属（`--resume` / `/sessions`）仍按**启动目录**算，不按工作区
+  路径 —— 否则每次运行的随机路径会让历史记忆和会话全部找不到。
+- 详见 `docs/workspace-isolation.md`。
+
 #### 多 agent 默认开启（一拖 N：3 槽位 + 双评审）
 
 **默认就是多 agent 模式**：一个任务也会起 3 个隔离的 agent —— 1 个干活，另外 2 个

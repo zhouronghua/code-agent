@@ -76,7 +76,7 @@ import {
 	stagnationMessage,
 	stagnationNudgeMessage,
 } from './agentProgressGuard';
-import { join } from 'path';
+import { join, isAbsolute, resolve as resolvePath } from 'path';
 import { agentHomeDir } from './agentHome';
 import {
 	DodGuard,
@@ -2478,6 +2478,29 @@ export class AgentLoop {
 		return details;
 	}
 
+	/**
+	 * Resolve relative `path` / `cwd` tool arguments against the working directory.
+	 *
+	 * The system prompt promises "All relative paths are relative to this
+	 * directory", but `URI.file()` / `spawn()` resolve against `process.cwd()`.
+	 * When the working directory is a per-run workspace clone those two differ,
+	 * and a relative path silently escaped the workspace into the launch repo.
+	 * Absolute paths, `~`-prefixed paths (the shell expands those) and empty
+	 * values are left untouched.
+	 */
+	private _resolveRelativeArgs(args: Record<string, unknown>): Record<string, unknown> {
+		const root = this._workingDirectory;
+		if (!root) return args;
+		let out: Record<string, unknown> | undefined;
+		for (const key of ['path', 'cwd']) {
+			const value = args[key];
+			if (typeof value !== 'string' || !value || value.startsWith('~') || isAbsolute(value)) continue;
+			if (!out) out = { ...args };
+			out[key] = resolvePath(root, value);
+		}
+		return out || args;
+	}
+
 	private async _executeTool(
 		toolCallId: string,
 		toolName: string,
@@ -2496,6 +2519,15 @@ export class AgentLoop {
 				error: `Unknown tool: ${toolName}`,
 			};
 		}
+
+		// Relative paths are documented as "relative to the working directory", but
+		// the file tools resolve them with `path.resolve()` — i.e. against
+		// `process.cwd()`. In the CLI the working directory is the per-run
+		// WORKSPACE clone, so a relative `path`/`cwd` from the model used to land
+		// in the launch repo instead of the workspace (observed: `write_file
+		// src/a.txt` edited the repo the user launched in). Resolve them here,
+		// once, for every tool that takes a path.
+		args = this._resolveRelativeArgs(args);
 
 		const writingTools = ['write_file', 'edit_file'];
 		if (writingTools.includes(toolName) && args.path) {

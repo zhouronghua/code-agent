@@ -19,6 +19,7 @@ import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { IAgentConfig, DEFAULT_AGENT_CONFIG } from 'vs/workbench/services/agent/common/agentModels';
 import { agentHomeDirs, agentHomeFileCandidates } from './agentHome';
+import { defaultWorkspaceRoot } from './agentWorkspace';
 import { BUNDLED_MODELS_FILE, bundledAssetPath } from './bundledAssets';
 
 /**
@@ -134,6 +135,13 @@ interface ConfigFile {
 		fallback_probe_interval_s?: number;
 		scenarios?: Record<string, string>;
 	};
+	workspace?: {
+		enabled?: boolean;
+		mode?: string;
+		root_dir?: string;
+		carry_dirty?: boolean;
+		keep?: boolean;
+	};
 	multi_agent?: {
 		enabled?: boolean;
 		agents?: number;
@@ -151,6 +159,26 @@ interface ConfigFile {
 			env?: Record<string, string>;
 		};
 	};
+}
+
+/**
+ * Resolved per-run workspace configuration (config.yaml `workspace:`).
+ *
+ * Every run that may modify code gets its own clone of the current repo, so
+ * several agents (or several runs) on the same repo never share a working
+ * tree, index or build output. See agentWorkspace.ts.
+ */
+export interface WorkspaceConfig {
+	/** Create a workspace per run (default true; `--no-workspace` turns it off). */
+	enabled: boolean;
+	/** `clone` (default) | `worktree` | `off`. */
+	mode: 'clone' | 'worktree' | 'off';
+	/** Root dir holding the per-run workspaces (default ~/.agents/workspaces/<repo>-<hash>). */
+	rootDir: string;
+	/** Carry the base repo's uncommitted changes into the workspace (default true). */
+	carryDirty: boolean;
+	/** Keep the workspace after the run (default true). */
+	keep: boolean;
 }
 
 /** Resolved multi-agent workflow configuration (config.yaml `multi_agent:`). */
@@ -252,6 +280,7 @@ function parseYaml(text: string): ConfigFile {
 			if (currentSection === 'agent') result.agent = result.agent || {};
 			if (currentSection === 'model_routing') result.model_routing = result.model_routing || {};
 			if (currentSection === 'multi_agent') result.multi_agent = result.multi_agent || {};
+			if (currentSection === 'workspace') result.workspace = result.workspace || {};
 			continue;
 		}
 
@@ -325,6 +354,19 @@ function parseYaml(text: string): ConfigFile {
 				}
 				continue;
 			}
+		}
+
+		if (currentSection === 'workspace' && indent === 2) {
+			if (!result.workspace) result.workspace = {};
+			const [key, ...rest] = trimmed.split(':');
+			const val = rest.join(':').trim();
+			const k = key.trim();
+			if (k === 'enabled') result.workspace.enabled = val === 'true' || val === '1' || val === 'yes';
+			else if (k === 'mode') result.workspace.mode = val;
+			else if (k === 'root_dir') result.workspace.root_dir = val;
+			else if (k === 'carry_dirty') result.workspace.carry_dirty = val === 'true' || val === '1' || val === 'yes';
+			else if (k === 'keep') result.workspace.keep = val === 'true' || val === '1' || val === 'yes';
+			continue;
 		}
 
 		if (currentSection === 'multi_agent') {
@@ -600,6 +642,8 @@ export interface ResolvedConfig {
 	modelRouting: ModelRoutingConfig;
 	/** Multi-agent workflow configuration (config.yaml `multi_agent:`). */
 	multiAgent: MultiAgentConfig;
+	/** Per-run workspace configuration (config.yaml `workspace:`). */
+	workspace: WorkspaceConfig;
 	/**
 	 * Whether the profile was explicitly pinned on the command line (--profile).
 	 * Only then is model routing disabled, so the agent never switches to another
@@ -832,6 +876,20 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		scenarios: fileConfig.model_routing?.scenarios || {},
 	};
 
+	// Per-run workspace: every run that may modify code gets its own clone of the
+	// current repo (outside the repo), so several agents on the same repo never
+	// share a working tree / index / build output. ON by default; `--no-workspace`
+	// or `workspace.enabled: false` runs in place.
+	const ws = fileConfig.workspace;
+	const wsMode = ws?.mode;
+	const workspace: WorkspaceConfig = {
+		enabled: ws?.enabled !== false,
+		mode: wsMode === 'worktree' || wsMode === 'off' || wsMode === 'clone' ? wsMode : 'clone',
+		rootDir: ws?.root_dir || defaultWorkspaceRoot(process.cwd()),
+		carryDirty: ws?.carry_dirty !== false,
+		keep: ws?.keep !== false,
+	};
+
 	// Multi-agent workflow: 3 isolated slots, review by the other two, finalize
 	// on 2x +1. ON by default: a single task still gets three agents — one works
 	// and the other two review its changes independently. `--no-multi-agent` or
@@ -871,6 +929,7 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		profiles,
 		modelRouting,
 		multiAgent,
+		workspace,
 		profileExplicit,
 	};
 }

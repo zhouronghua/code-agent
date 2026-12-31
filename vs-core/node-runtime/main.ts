@@ -52,6 +52,7 @@ import { RunTerminalTool } from '../../src/vs/workbench/contrib/agent/common/too
 import { PollTool } from '../../src/vs/workbench/contrib/agent/common/tools/poll';
 import { loadMcpServersFromJsonFile, registerMcpTools, McpServerSpec } from '../../src/vs/workbench/contrib/agent/common/agentMcp';
 import { loadConfig, loadConfigForProfile, listProfiles, ResolvedConfig } from '../../src/vs/workbench/contrib/agent/common/agentConfig';
+import { createAgentWorkspace, IAgentWorkspace, IWorkspaceSpec, WorkspaceMode } from '../../src/vs/workbench/contrib/agent/common/agentWorkspace';
 import { ModelRouter } from '../../src/vs/workbench/contrib/agent/common/agentModelRouter';
 import { SkillsLoader } from '../../src/vs/workbench/contrib/agent/common/agentSkills';
 import { defaultSkillsDir } from '../../src/vs/workbench/contrib/agent/common/agentSkillFactory';
@@ -781,6 +782,11 @@ interface CLIOptions {
 	autoRoute?: boolean;
 	/** --trace-show [sessionId]: print a run's audit trail (no id = list them). */
 	traceShow?: string;
+	// ---- per-run workspace (clone of the current repo) ----
+	/** --workspace <clone|worktree|off>: how the per-run workspace is created. */
+	workspace?: string;
+	/** --workspace-root <dir>: root dir holding the per-run workspaces. */
+	workspaceRoot?: string;
 }
 
 function parseArgs(): CLIOptions {
@@ -889,6 +895,17 @@ function parseArgs(): CLIOptions {
 				break;
 			case '--auto-route':
 				opts.autoRoute = true;
+				break;
+			case '--workspace':
+				i++;
+				opts.workspace = args[i];
+				break;
+			case '--no-workspace':
+				opts.workspace = 'off';
+				break;
+			case '--workspace-root':
+				i++;
+				opts.workspaceRoot = args[i];
 				break;
 			case '--trace-show': {
 				// Optional id: `--trace-show <id>` prints that run, a bare
@@ -1045,6 +1062,14 @@ Options:
                               (1 works, 2 review). Use --no-multi-agent to run
                               the classic single-agent loop instead.
   --no-multi-agent            Disable the default multi-agent workflow
+  --workspace <mode>          Per-run workspace: clone|worktree|off. DEFAULT
+                              clone: the current repo is cloned into
+                              ~/.agents/workspaces/<repo>-<hash>/<stamp> and the
+                              agent edits/builds/tests THERE, so the repo you
+                              launched in is never written to and two agents on
+                              the same repo cannot collide.
+  --no-workspace              Run in place (no workspace clone)
+  --workspace-root <dir>      Root dir for the per-run workspaces
   --works-file <json>         JSON array of work items for --multi-agent
   --isolation <mode>          Per-agent isolation: worktree|copy|dir|container
   --isolation-root <dir>      Root dir for per-agent workspaces (default .multi-agent)
@@ -1251,20 +1276,26 @@ async function setupTracing(release: string, cliOverride?: 'on' | 'off'): Promis
 	process.once('SIGTERM', () => { void flushTracing().finally(() => process.exit(143)); });
 }
 
-async function createServices(resolved: ResolvedConfig, memoryOverride?: 'on' | 'off', opts?: CLIOptions) {
+async function createServices(resolved: ResolvedConfig, memoryOverride?: 'on' | 'off', opts?: CLIOptions, workDir?: string) {
 	const config = resolved.agentConfig;
 	if (!config.apiKey) {
 		console.error(`${C.red}No API key found. Set OPENAI_API_KEY, or configure apiKey in ~/.agents/models.json or config.yaml.${C.reset}`);
 		process.exit(1);
 	}
 
+	// `workDir` is the per-run workspace (a clone of the repo the user launched
+	// in). Every file/terminal tool is rooted there, so the agent's edits,
+	// builds and tests never touch the launch repo. Defaults to the launch dir
+	// for callers that run in place (--no-workspace, non-git dirs).
+	const cwd = workDir || process.cwd();
+
 	const llmProvider = LLMProviderFactory.create(config);
 	const fileService = new NodeFileService();
 	const searchService = new NodeSearchService();
-	const terminalService = new NodeTerminalService(process.cwd());
+	const terminalService = new NodeTerminalService(cwd);
 
 	const toolRegistry = new ToolRegistry();
-	const workspaceRoot = URI.file(process.cwd());
+	const workspaceRoot = URI.file(cwd);
 	toolRegistry.register(new ReadFileTool(fileService));
 	toolRegistry.register(new WriteFileTool(fileService));
 	toolRegistry.register(new EditFileTool(fileService));
@@ -1274,8 +1305,8 @@ async function createServices(resolved: ResolvedConfig, memoryOverride?: 'on' | 
 	toolRegistry.registerAlias('search_content', 'search_text');
 	// The checklist is registered by the AgentLoop (it owns the list and the
 	// onDidUpdateTodos event the host renders from), not here.
-	toolRegistry.register(new RunTerminalTool(terminalService, process.cwd()));
-	toolRegistry.register(new PollTool(terminalService, process.cwd()));
+	toolRegistry.register(new RunTerminalTool(terminalService, cwd));
+	toolRegistry.register(new PollTool(terminalService, cwd));
 
 	// ---- Skill management ("Skills of Skills"): catalog / create / update ----
 	// Ports dsh-run2skill's skill packaging logic so the agent can manage its own
@@ -1312,6 +1343,9 @@ async function createServices(resolved: ResolvedConfig, memoryOverride?: 'on' | 
 	if (memoryConfig) {
 		// The workspace directory is what L1 memories are tagged with / scoped by.
 		// In the CLI the workspace IS the working directory the agent was launched in.
+		// Deliberately the LAUNCH dir, not the per-run workspace clone: memories
+		// belong to the project, and a throwaway clone path would hide every
+		// memory written by earlier runs in the same repo.
 		memoryClient = new MemoryClient(memoryConfig, { workspaceDir: process.cwd() });
 		toolRegistry.register(new MemorySearchTool(memoryClient));
 		toolRegistry.register(new ConversationSearchTool(memoryClient));
@@ -1383,7 +1417,7 @@ async function createServices(resolved: ResolvedConfig, memoryOverride?: 'on' | 
 	return { config, llmProvider, toolRegistry, checkpointManager, memoryClient, mcpTransports };
 }
 
-function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions, onStatus?: (status: string) => void) {
+function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions, onStatus?: (status: string) => void, workDir?: string) {
 	if (opts.streaming) {
 		agentLoop.onDidStreamToken(token => {
 			process.stdout.write(token);
@@ -1452,7 +1486,7 @@ function attachAgentListeners(agentLoop: AgentLoop, opts: CLIOptions, onStatus?:
 	// is display-only (it never enters the model's context), so it is rendered
 	// here with the host's own color + path decisions.
 	agentLoop.onDidReceiveToolDiff(toolDiff => {
-		const displayPath = displayPathFor(toolDiff.path, process.cwd(), nodePath.sep);
+		const displayPath = displayPathFor(toolDiff.path, workDir || process.cwd(), nodePath.sep);
 		const card = colorDiff
 			? renderFileDiffAnsi(toolDiff, { color: true, displayPath })
 			: renderFileDiffPlain(toolDiff, displayPath);
@@ -1599,6 +1633,74 @@ function buildIsolationSpec(opts: CLIOptions, ma: ResolvedConfig['multiAgent'], 
 		libraryPaths: [...ma.isolation.libraryPaths, ...splitList(opts.libraryPaths)],
 		env,
 	};
+}
+
+/** Merge CLI workspace flags over config.yaml `workspace:`. */
+function buildWorkspaceSpec(opts: CLIOptions, resolved: ResolvedConfig, cwd: string): IWorkspaceSpec {
+	const ws = resolved.workspace;
+	const raw = (opts.workspace || ws.mode) as WorkspaceMode;
+	const mode: WorkspaceMode = raw === 'clone' || raw === 'worktree' || raw === 'off' ? raw : 'clone';
+	return {
+		mode: ws.enabled ? mode : 'off',
+		baseDir: cwd,
+		rootDir: nodePath.resolve(cwd, opts.workspaceRoot || ws.rootDir),
+		carryDirty: ws.carryDirty,
+		keep: ws.keep,
+	};
+}
+
+/**
+ * Create the per-run workspace (a clone of the current repo) and report it.
+ *
+ * Returns `undefined` when the feature is off or the launch dir is not a git
+ * repo — the caller then runs in place, which is the old behaviour.
+ */
+function openRunWorkspace(opts: CLIOptions, resolved: ResolvedConfig, label: string): IAgentWorkspace | undefined {
+	const spec = buildWorkspaceSpec(opts, resolved, process.cwd());
+	if (spec.mode === 'off') {
+		console.log(`${C.dim}[WORKSPACE] off — running in place (${process.cwd()})${C.reset}`);
+		return undefined;
+	}
+	const ws = createAgentWorkspace(spec);
+	if (!ws) {
+		console.log(`${C.dim}[WORKSPACE] ${process.cwd()} is not a git repo — running in place${C.reset}`);
+		return undefined;
+	}
+	console.log(`${C.green}[WORKSPACE]${C.reset} ${label}: ${ws.detail} of ${ws.baseDir}`);
+	console.log(`${C.dim}  dir:    ${ws.dir}${C.reset}`);
+	if (ws.baseCommit) console.log(`${C.dim}  base:   ${ws.baseCommit.slice(0, 12)}${C.reset}`);
+	if (ws.carried.length > 0) {
+		const shown = ws.carried.slice(0, 8).join(', ');
+		const more = ws.carried.length > 8 ? ` (+${ws.carried.length - 8} more)` : '';
+		console.log(`${C.dim}  carried ${ws.carried.length} uncommitted file(s): ${shown}${more}${C.reset}`);
+	}
+	for (const s of ws.skipped) console.log(`${C.yellow}  not carried: ${s}${C.reset}`);
+	console.log(`${C.dim}  the repo you launched in is NOT modified; edits/builds/tests happen in the workspace${C.reset}`);
+	return ws;
+}
+
+/** System-prompt note telling the agent it works in an isolated clone. */
+function workspacePromptNote(ws: IAgentWorkspace | undefined): string {
+	if (!ws) return '';
+	return [
+		'## Workspace (isolated clone)',
+		`- You are working in an isolated clone of the repository: ${ws.dir}`,
+		`- The repository the user launched from (${ws.baseDir}) must NOT be modified — never write, build or test there.`,
+		'- Do all edits, builds and tests inside the workspace; the harness exports the diff as a patch when the run ends.',
+	].join('\n');
+}
+
+/** Print where the work landed + export its patch (called on exit). */
+function reportRunWorkspace(ws: IAgentWorkspace | undefined): void {
+	if (!ws) return;
+	const patch = ws.patch();
+	console.log(`\n${C.dim}Workspace: ${ws.dir}${C.reset}`);
+	if (patch) {
+		console.log(`${C.dim}Patch:     ${patch}${C.reset}`);
+		console.log(`${C.dim}Apply:     git -C ${ws.baseDir} apply ${patch}${C.reset}`);
+	} else {
+		console.log(`${C.dim}No changes in the workspace (nothing to apply).${C.reset}`);
+	}
 }
 
 /**
@@ -2188,15 +2290,21 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 	console.log(`${C.green}[BATCH]${C.reset} start pid=${process.pid} mode=${modeLabel} cwd=${process.cwd()}`);
 	console.log(`${C.dim}${task.length > 400 ? task.slice(0, 400) + '…' : task}${C.reset}`);
 
+	// Per-run workspace: a batch run modifies code too, so it gets its own clone
+	// of the current repo (same contract as the interactive path).
+	const workspace = openRunWorkspace(opts, resolved, 'batch');
+	const runCwd = workspace?.dir ?? process.cwd();
+
 	const { config, llmProvider, toolRegistry, checkpointManager, memoryClient } =
-		await createServices(resolved, opts.memory, opts);
+		await createServices(resolved, opts.memory, opts, runCwd);
 	if (opts.stepTimeout && opts.stepTimeout > 0) config.stepTimeout = opts.stepTimeout;
 
 	const modeManager = new AgentModeManager();
 	modeManager.switchMode(opts.mode);
-	const agentLoop = new AgentLoop(config, llmProvider, toolRegistry, modeManager, checkpointManager, process.cwd(), memoryClient, tracing);
+	const agentLoop = new AgentLoop(config, llmProvider, toolRegistry, modeManager, checkpointManager, runCwd, memoryClient, tracing);
 	agentLoop.registerTodoTool();
-	agentLoop.setExtraSystemPrompt(buildSkillsContext(skillsLoader, opts.useSkill, task));
+	agentLoop.setExtraSystemPrompt([workspacePromptNote(workspace), buildSkillsContext(skillsLoader, opts.useSkill, task)]
+		.filter(Boolean).join('\n\n'));
 
 	// ---- Session continuity for background runs ----
 	// A batch run used to persist ONLY a task log, so the context was unreachable
@@ -2250,7 +2358,7 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 	// access timeout on the primary model by switching to the fallback model.
 	wireModelFallback(agentLoop, new ModelRouter(resolved.modelRouting, resolved.profiles, config));
 
-	attachAgentListeners(agentLoop, opts);
+	attachAgentListeners(agentLoop, opts, undefined, runCwd);
 
 	let timedOut = false;
 	const timer = opts.batchTimeout && opts.batchTimeout > 0
@@ -2341,6 +2449,7 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 		mode: modeLabel,
 		pid: process.pid,
 		cwd: process.cwd(),
+		workspace: workspace?.dir,
 		startedAt: new Date(startedAt).toISOString(),
 		finishedAt: new Date().toISOString(),
 		durationMs,
@@ -2353,6 +2462,10 @@ async function runBatchMode(opts: CLIOptions, resolved: ResolvedConfig, skillsLo
 	if (opts.batchResult) writeJsonFile(opts.batchResult, result);
 
 	const tag = success ? `${C.green}SUCCESS` : `${C.red}${status.toUpperCase()}`;
+	// Where the work landed + the patch to apply to the launch repo. Printed
+	// BEFORE the summary line: a cron job greps for `[BATCH] SUCCESS` and that
+	// line must stay last.
+	reportRunWorkspace(workspace);
 	if (sessionId) {
 		// Print it BEFORE the summary line: a cron job greps for `[BATCH] SUCCESS` and
 		// that line must stay last, or the parent job sees nothing. The id also has to
@@ -2735,11 +2848,17 @@ async function main() {
 		return;
 	}
 
-	const { config, llmProvider, toolRegistry, checkpointManager, memoryClient } = await createServices(resolved, opts.memory, opts);
+	// ---- Per-run workspace: clone the current repo, work in the clone ----
+	// The launch repo is never written to: edits, builds and tests all happen in
+	// the workspace, so two agents (or two runs) on the same repo cannot collide.
+	const workspace = openRunWorkspace(opts, resolved, 'run');
+	const runCwd = workspace?.dir ?? process.cwd();
+
+	const { config, llmProvider, toolRegistry, checkpointManager, memoryClient } = await createServices(resolved, opts.memory, opts, runCwd);
 	const modeManager = new AgentModeManager();
 	modeManager.switchMode(opts.mode);
 
-	const agentLoop = new AgentLoop(config, llmProvider, toolRegistry, modeManager, checkpointManager, process.cwd(), memoryClient, tracing);
+	const agentLoop = new AgentLoop(config, llmProvider, toolRegistry, modeManager, checkpointManager, runCwd, memoryClient, tracing);
 	// The loop owns the checklist, so it registers the tool (exactly once, even
 	// though `createServices` is shared by every mode).
 	agentLoop.registerTodoTool();
@@ -2778,7 +2897,8 @@ async function main() {
 	// Inject skills + rules into agent's system prompt
 	// Pass task description for auto-matching skills
 	const taskDescription = opts.tasks.length > 0 ? opts.tasks.join(' ') : undefined;
-	const extraPrompt = buildSkillsContext(skillsLoader, opts.useSkill, taskDescription);
+	const extraPrompt = [workspacePromptNote(workspace), buildSkillsContext(skillsLoader, opts.useSkill, taskDescription)]
+		.filter(Boolean).join('\n\n');
 	if (extraPrompt) {
 		agentLoop.setExtraSystemPrompt(extraPrompt);
 	}
@@ -2786,7 +2906,7 @@ async function main() {
 	// The pinned footer is created further down (after the banner); this holder
 	// lets the agent listeners report status before it exists.
 	let onFooterStatus: ((status: string) => void) | undefined;
-	attachAgentListeners(agentLoop, opts, status => onFooterStatus?.(status));
+	attachAgentListeners(agentLoop, opts, status => onFooterStatus?.(status), runCwd);
 
 	// ---- Session management ----
 	let currentSessionId: string | undefined;
@@ -3116,6 +3236,8 @@ async function main() {
 			if (currentSessionId) {
 				console.log(`\n${C.dim}Session saved: ${currentSessionId}${C.reset}`);
 			}
+			// Where the work landed + the patch to apply to the launch repo.
+			reportRunWorkspace(workspace);
 			console.log(`${C.dim}Goodbye!${C.reset}`);
 		} catch (e) {
 			// Ensure we always try to clean up even if save fails

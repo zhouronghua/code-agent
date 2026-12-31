@@ -250,6 +250,28 @@ rules:
 #   workspace_scope: strict  # strict | loose | off   (L0/L1 isolation, default strict)
 #   workspace_dir: ""        # optional absolute workspace dir override
 
+# Per-run workspace — 每次需要修改代码时，先给这次运行建一个独立工作区：
+# 把当前仓库 clone 一份到工作区，agent 的读写/搜索/终端工具都以工作区为工作目录，
+# 修改、编译、测试全在工作区里做。启动时所在的仓库目录**不会被写**，所以多个 agent
+# （或同一仓库的多次运行）不会互相踩工作树 / index / 构建产物。
+#
+#   code-agent "fix the dot kernel"          # 默认：clone 到工作区再干活
+#   code-agent --no-workspace "…"            # 就地运行（旧行为）
+#   code-agent --workspace worktree "…"      # 用 git worktree 代替 clone
+#   code-agent --workspace-root /data/ws "…" # 换工作区根目录
+#
+# 退出时会打印工作区路径，并把 diff 导出成 patch（<root_dir>/patches/<工作区名>.patch），
+# 用 `git -C <原仓库> apply <patch>` 即可把改动带回原仓库。
+#
+# workspace:
+#   enabled: true           # 默认开；--no-workspace 或 enabled: false 就地运行
+#   mode: clone             # clone（默认，git clone --local）| worktree | off
+#   root_dir: ""            # 工作区根目录；默认 ~/.agents/workspaces/<repo>-<hash>
+#                           # （在仓库之外，绝不污染主工作树）
+#   carry_dirty: true       # 把原仓库未提交的改动（tracked diff + 未忽略的
+#                           # untracked 文件）带进工作区，agent 从你磁盘上的真实状态开始
+#   keep: true              # 运行结束后保留工作区（false = 退出即删）
+
 # Multi-agent workflow — 3 isolated agents work on independent work items in
 # rounds. Each worker's result is reviewed by the OTHER TWO agents; both must
 # vote +1 before the worker may finalize (Gerrit patch, or Gitee branch + MR +
