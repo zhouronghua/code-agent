@@ -411,6 +411,25 @@ def main():
     check('\x1b[?25h' in raw3, 'the typing caret is shown (?25h)')
     check(re.search(r'\x1b\[%d;\d+H' % 30, raw3) is not None, 'the caret is positioned on the footer row')
 
+    # -----------------------------------------------------------------------
+    print('\n' + '=' * 78)
+    print('TEST: Down past the newest history entry leaves an EMPTY input line')
+    print('=' * 78)
+    # Regression: readline's own keypress handler runs BEFORE the footer's, so
+    # it replaced the line with the recalled entry first; the footer then saved
+    # that entry as the "draft" and Down at the bottom restored the last prompt
+    # instead of an empty line — you had to delete it before typing a new one.
+    screen4, snaps4 = run_session(port, [
+        (2.5, b'/mode\r'),      # a submitted line → history entry
+        (0.6, b'\x1b[A'),       # Up → recall '/mode'
+        (0.6, b'\x1b[B'),       # Down → back to the (empty) draft
+    ], wait=9)
+    last4 = screen4.last_line()
+    # The footer row is `<status> │ > <input>`; after Down the input must be
+    # empty, i.e. the row ends right after the prompt.
+    check('/mode' not in last4, 'Down at the bottom does not keep the last prompt', last4[:100])
+    check(last4.rstrip().endswith('>'), 'the input line is empty after Down (ends at the prompt)', last4[:100])
+
     print()
     print('=' * 78)
     print('RESULT:', 'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED')

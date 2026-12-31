@@ -85,6 +85,13 @@ export function buildWorkPrompt(work: IWorkItem, env: AgentEnvironment, feedback
 	lines.push(work.description);
 	if (work.repo) lines.push(`Repository: ${work.repo}`);
 	if (work.branch) lines.push(`Target branch: ${work.branch}`);
+	if (work.repo) {
+		lines.push('');
+		lines.push('## Repository boundary');
+		lines.push(`This sub-task owns the repository: ${work.repo}.`);
+		lines.push('Do NOT modify any other repository — another agent owns it, and each agent');
+		lines.push('has its own isolated workspace so the repositories never share context.');
+	}
 	if (work.scope && work.scope.length > 0) {
 		lines.push('');
 		lines.push('## Scope (stay inside it)');

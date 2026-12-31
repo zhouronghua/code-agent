@@ -102,6 +102,7 @@ import {
 	IMultiAgentEvent,
 	IMultiAgentResult,
 	shouldUseMultiAgent,
+	detectRepositories,
 } from '../../src/vs/workbench/contrib/agent/common/agentMultiAgent';
 import {
 	MultiAgentTrace,
@@ -1800,7 +1801,18 @@ async function runMultiAgentMode(
 	// sub-agent works on a small, focused problem instead of one agent carrying
 	// the whole context. A reply that cannot be parsed falls back to the single
 	// work item — decomposition never fails a run.
-	const wantDecompose = opts.decompose === true || resolved.multiAgent.decompose;
+	// A task that spans SEVERAL repositories is always split: one sub-task per
+	// repository, so each repo gets its own agent and its own isolated context
+	// (one agent carrying every repo's context is exactly the pollution the
+	// 一拖 N split exists to avoid).
+	const multiRepo = works.length === 1 && !opts.worksFile && !resumedState
+		? detectRepositories(works[0].description)
+		: [];
+	const wantDecompose = opts.decompose === true || resolved.multiAgent.decompose || multiRepo.length >= 2;
+	if (multiRepo.length >= 2) {
+		console.log(`${C.magenta}[DECOMPOSE]${C.reset} multi-repo task (${multiRepo.join(', ')}) — `
+			+ 'splitting into one sub-task per repository');
+	}
 	if (wantDecompose && works.length === 1 && !opts.worksFile && !resumedState) {
 		const task = works[0].description;
 		const subWorks = await decomposeTask(task, llmProvider, config, {

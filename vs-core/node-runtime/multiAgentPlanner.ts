@@ -54,6 +54,10 @@ export function buildDecomposePrompt(task: string, opts: IDecomposeOptions): str
 	lines.push('- "scope" lists the capability/skill the sub-agent needs (e.g. "kurama", "gcusim", "docs").');
 	lines.push('- "description" is the brief the sub-agent receives: where the inputs are, what to');
 	lines.push('  produce, what to write to disk, and what it must NOT do.');
+	lines.push('- MULTI-REPO: if the task spans several repositories, create ONE sub-task per');
+	lines.push('  repository, set its "repo" to that repository, and say in the brief that it owns');
+	lines.push('  only that repository. Each sub-agent gets its own isolated workspace, so the');
+	lines.push('  repositories must never share one agent\'s context.');
 	lines.push(`- At most ${max} sub-tasks. Prefer fewer: 1-3 is usually right.`);
 	lines.push('- If the task is already single-point, return exactly one sub-task.');
 	lines.push('');
@@ -65,6 +69,7 @@ export function buildDecomposePrompt(task: string, opts: IDecomposeOptions): str
 	lines.push('    "title": "<short title>",');
 	lines.push('    "description": "<the brief for the sub-agent>",');
 	lines.push('    "scope": ["<capability>"],');
+	lines.push('    "repo": "<repository this sub-task owns, if any>",');
 	lines.push('    "dependsOn": [],');
 	lines.push('    "target": "none"');
 	lines.push('  }');

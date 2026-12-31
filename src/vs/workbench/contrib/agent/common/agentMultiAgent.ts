@@ -779,6 +779,39 @@ const ROUTE_EXPLICIT = /多\s*agent|multi-?agent|subagent|子\s*agent|编排|orc
 const ROUTE_PURE_QUESTION = /^(请问|问一下|什么是|为什么|怎么理解|如何理解|解释一下|介绍一下|说明一下|能否|是否|可以吗|what is|why |how does|explain)/i;
 
 /**
+ * Repository names that show up in this workspace's tasks.
+ *
+ * Used to detect a task that spans SEVERAL repositories: those must go through
+ * the multi-agent workflow with one agent per repository, otherwise one agent
+ * carries every repo's context and the repositories pollute each other.
+ */
+const KNOWN_REPOS: readonly string[] = [
+	'kurama', 'llvm', 'gcusim', 'logicsim', 'caps', 'triton', 'tilelang',
+	'flaggems', 'topsop', 'libdevice', 'draco', 'code-agent', 'efgcu',
+];
+
+/**
+ * Repositories a prompt refers to (distinct, lower-cased).
+ *
+ * Two sources: the known repo names above, and absolute / home paths whose
+ * last segment is the repo directory (`~/work/kurama`, `/srv/gcusim`).
+ */
+export function detectRepositories(prompt: string): string[] {
+	const p = prompt || '';
+	const found = new Set<string>();
+	for (const repo of KNOWN_REPOS) {
+		const rx = new RegExp(`(^|[^\\w-])${repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w-]|$)`, 'i');
+		if (rx.test(p)) found.add(repo);
+	}
+	const pathRx = /(?:~|\/)[\w.-]+(?:\/[\w.-]+)+/g;
+	for (const m of p.match(pathRx) || []) {
+		const seg = m.split('/').filter(Boolean).pop();
+		if (seg && seg.length > 1) found.add(seg.toLowerCase());
+	}
+	return [...found];
+}
+
+/**
  * Decide whether a prompt should go through the multi-agent workflow.
  *
  * The practice write-up is explicit about this: a simple, single-point problem
@@ -805,6 +838,14 @@ export function shouldUseMultiAgent(prompt: string): IRouteDecision {
 	if (ROUTE_EXPLICIT.test(p)) return { useMultiAgent: true, reason: 'explicit multi-agent request' };
 	if (ROUTE_CHAIN.test(p)) return { useMultiAgent: true, reason: 'multi-step chain' };
 	if (ROUTE_LOOP.test(p)) return { useMultiAgent: true, reason: 'end-to-end / closed-loop task' };
+
+	// Several repositories in one task: always multi-agent, one agent per repo.
+	// A single agent would carry every repo's context and they would pollute
+	// each other.
+	const repos = detectRepositories(p);
+	if (repos.length >= 2) {
+		return { useMultiAgent: true, reason: `multi-repo task (${repos.join(', ')})` };
+	}
 
 	if (domains.length >= 2 && hasVerb) {
 		return { useMultiAgent: true, reason: `cross-domain task (${domains.join('+')})` };

@@ -318,6 +318,23 @@ runs those. The reply is parsed tolerantly (fenced block, prose around the
 array, missing fields); an unparseable reply falls back to running the task as
 a single work item, so decomposition can never fail a run.
 
+### Multi-repo tasks: one agent per repository
+
+A task that spans **several repositories** is split automatically — no
+`--decompose` needed. `detectRepositories()` finds the repos named in the
+prompt (known repo names + absolute/home paths), and when there are two or
+more the orchestrator creates **one sub-task per repository**, each with its
+own `repo`, its own isolated workspace and its own context:
+
+```
+[DECOMPOSE] multi-repo task (kurama, gcusim) — splitting into one sub-task per repository
+```
+
+The worker prompt then carries an explicit **repository boundary** ("this
+sub-task owns `kurama`; do NOT modify any other repository"). One agent
+carrying every repo's context is exactly the pollution the split exists to
+avoid.
+
 ## Routing: when is multi-agent worth it?
 
 `--auto-route` (or `multi_agent.auto_route: true`) sends simple, single-point
@@ -328,6 +345,8 @@ cross-domain / cross-repo tasks:
 |---|---|
 | `什么是 multi-agent？` | single agent (short concept question) |
 | `fix the dot kernel` | single agent (short, single-point) |
+| `改 kurama 的 gemm 指令` | single agent (one repo, single point) |
+| `改 kurama 的 gemm 指令，再改 gcusim 的 flash 实现` | multi-agent (multi-repo) |
 | `先编译 gcusim 然后验证 caps` | multi-agent (chain) |
 | `排查 kurama 的 gemm 指令并验证 gcusim 仿真结果` | multi-agent (cross-domain) |
 | `用多 agent 帮我做这个` | multi-agent (explicit) |

@@ -38,6 +38,7 @@ import {
 	decisionVerdict,
 	outputFingerprint,
 	shouldUseMultiAgent,
+	detectRepositories,
 } from 'vs/workbench/contrib/agent/common/agentMultiAgent';
 import {
 	MultiAgentTrace,
@@ -1269,6 +1270,70 @@ console.log('\n[7k] PinnedFooter input history: Up/Down are classic (bash), not 
 	footer.dispose();
 }
 
+console.log('\n[7l] PinnedFooter history through the REAL keypress path (readline also listens)');
+{
+	// Regression: readline registers its own keypress handler at
+	// createInterface, i.e. BEFORE the footer's. It replaced `rl.line` with the
+	// recalled entry first, so the footer captured THAT as the "draft" and Down
+	// at the bottom of the history restored the last prompt instead of an empty
+	// line — you had to delete it before typing a new prompt. The test above
+	// calls `_onKeypress` directly and never saw it; this one emits the real
+	// `keypress` event so both handlers run, in registration order.
+	const out = new FakeStream();
+	out.rows = 24;
+	out.columns = 80;
+	const input = new (class extends EventEmitter {
+		isTTY = true;
+		isRaw = false;
+		setRawMode(m: boolean): this { this.isRaw = m; return this; }
+		resume(): this { return this; }
+		pause(): this { return this; }
+	})();
+	const footer = new PinnedFooter({ out: out as any, input: input as any });
+	footer.start();
+	const press = (name: string) => input.emit('keypress', '', { name });
+	const submit = (line: string) => {
+		(footer.rl as any).line = line;
+		(footer.rl as any)._addHistory();   // readline's own history (must stay empty)
+		footer.rl.emit('line', line);       // the footer's history
+		(footer.rl as any).line = '';
+		(footer.rl as any).cursor = 0;
+	};
+	const line = () => (footer.rl as any).line;
+
+	submit('/mode');
+	press('up');
+	eq(line(), '/mode', 'Up recalls the submitted line');
+	press('down');
+	eq(line(), '', 'Down at the bottom of the history shows an EMPTY line (not the last prompt)');
+	press('down');
+	eq(line(), '', 'Down again stays empty');
+
+	// Two entries: walking all the way down ends on an empty line.
+	submit('first');
+	submit('second');
+	press('up');
+	eq(line(), 'second', 'Up recalls the newest entry');
+	press('up');
+	eq(line(), 'first', 'Up again walks to the older entry');
+	press('down');
+	eq(line(), 'second', 'Down walks forward');
+	press('down');
+	eq(line(), '', 'Down past the newest entry is an empty line');
+
+	// A draft that was being typed is still restored.
+	(footer.rl as any).line = 'hello';
+	(footer.rl as any).cursor = 5;
+	press('up');
+	eq(line(), 'second', 'Up recalls even with text typed');
+	press('down');
+	eq(line(), 'hello', 'Down restores the typed draft');
+
+	// readline's own history must stay disabled, or it fights the footer again.
+	eq((footer.rl as any).history.length, 0, 'readline history is disabled (historySize 0)');
+	footer.dispose();
+}
+
 console.log('\n[10d] AgentSessionManager persists the multi-agent run state');
 {
 	const root = tmpRoot('masess');
@@ -1616,6 +1681,44 @@ console.log('\n[15] shouldUseMultiAgent');
 }
 
 // ---------------------------------------------------------------------------
+// 15b. Multi-repo: auto multi-agent, one agent per repository
+// ---------------------------------------------------------------------------
+
+console.log('\n[15b] multi-repo detection + routing');
+{
+	eq(detectRepositories('fix the dot kernel').length, 0, 'a single-repo prompt names no repo');
+	eq(detectRepositories('排查 kurama 的 gemm 指令').join(','), 'kurama', 'a known repo name is detected');
+	eq(detectRepositories('改 kurama 和 gcusim').sort().join(','), 'gcusim,kurama', 'two known repos are detected');
+	eq(detectRepositories('改 ~/work/kurama 和 /srv/gcusim').sort().join(','), 'gcusim,kurama',
+		'absolute / home paths are detected by their last segment');
+	eq(detectRepositories('kurama 和 kurama').join(','), 'kurama', 'the same repo twice counts once');
+
+	// Several repositories in one task → always multi-agent (one agent per repo).
+	const multi = shouldUseMultiAgent('改 kurama 的 gemm 指令，再改 gcusim 的 flash 实现');
+	eq(multi.useMultiAgent, true, 'a multi-repo task routes to multi-agent');
+	ok(multi.reason.includes('multi-repo'), `the reason names the multi-repo rule (${multi.reason})`);
+	ok(multi.reason.includes('kurama') && multi.reason.includes('gcusim'), 'the reason lists the repos');
+
+	// A single repo stays on the single-agent path.
+	eq(shouldUseMultiAgent('改 kurama 的 gemm 指令').useMultiAgent, false, 'a single-repo task stays single-agent');
+
+	// The decomposition prompt asks for one sub-task per repository.
+	const dp = buildDecomposePrompt('改 kurama 和 gcusim', { maxWorks: 3 });
+	ok(dp.includes('MULTI-REPO'), 'decompose prompt has the multi-repo rule');
+	ok(dp.includes('ONE sub-task per'), 'decompose prompt asks for one sub-task per repository');
+	ok(dp.includes('"repo"'), 'decompose prompt asks for the repo field');
+
+	// A decomposed sub-task keeps its repo and gets an explicit boundary.
+	const works = parseDecomposedWorks(JSON.stringify([
+		{ id: 's1', title: 'kurama', description: 'fix the gemm instruction', repo: 'kurama', scope: ['kurama'] },
+		{ id: 's2', title: 'gcusim', description: 'fix the flash impl', repo: 'gcusim', scope: ['gcusim'] },
+	]), { maxWorks: 3 });
+	eq(works.length, 2, 'two per-repo sub-tasks parsed');
+	eq(works[0].repo, 'kurama', 'the repo field survives parsing');
+	eq(works[1].repo, 'gcusim', 'each sub-task keeps its own repo');
+}
+
+// ---------------------------------------------------------------------------
 // 16. Scope + artifacts in the prompts
 // ---------------------------------------------------------------------------
 
@@ -1628,6 +1731,12 @@ console.log('\n[16] scope + artifacts');
 	const wp = buildWorkPrompt(work('w1', { scope: ['kurama', 'gcusim'] }), env);
 	ok(wp.includes('Scope (stay inside it)'), 'work prompt states the scope');
 	ok(wp.includes('kurama, gcusim'), 'work prompt names the scope');
+
+	// A per-repo sub-task gets an explicit repository boundary.
+	const rp2 = buildWorkPrompt(work('w2', { repo: 'kurama' }), env);
+	ok(rp2.includes('Repository boundary'), 'work prompt states the repository boundary');
+	ok(rp2.includes('owns the repository: kurama'), 'work prompt names the owned repository');
+	ok(rp2.includes('Do NOT modify any other repository'), 'work prompt forbids touching other repos');
 	ok(wp.includes('Success criteria'), 'work prompt asks for a success criterion');
 	const artifacts = workArtifactsDir(env, 'w1');
 	ok(wp.includes(artifacts), 'work prompt names the shared artifact dir');

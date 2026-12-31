@@ -480,6 +480,10 @@ issue，理由回灌给干活的 agent 返工（最多 `max_review_rounds` 轮�
 - **一拖 N 拆解**：`--decompose`（或 `multi_agent.decompose: true`）先让编排者把**一个**
   任务拆成若干窄子任务（各自带 `scope` 与 `dependsOn`），再交给 3 槽位流程跑；拆解结果
   解析失败就退回「整任务当一个 work」，不会让运行失败。
+- **多仓库任务自动拆**：提示词里出现**两个及以上仓库**（已知仓库名或 `~/work/xxx` 这类
+  路径）时**自动**拆成「每个仓库一个子任务」，不需要 `--decompose`；每个子任务带自己的
+  `repo`、自己的工作区与上下文，worker 提示词里写明「只改这个仓库，不要碰别的仓库」——
+  避免一个 agent 同时扛多个仓库的上下文互相污染。路由上多仓库任务也一律走多 agent。
 - **什么时候用多 agent**：`--auto-route`（或 `multi_agent.auto_route: true`）把简单/单点
   问题交给单 agent，只有长任务 / 跨领域 / 跨仓库任务才走 3 槽位；`--multi-agent` /
   `--no-multi-agent` 永远优先于该启发式。

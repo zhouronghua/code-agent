@@ -123,6 +123,15 @@ export class PinnedFooter {
 			output: this._sink,
 			terminal: true,
 			completer: options.completer,
+			// The footer owns Up/Down (see `_browseHistory`). readline's own
+			// history must be OFF: its keypress handler is registered first, so
+			// it replaced `rl.line` with the recalled entry BEFORE the footer's
+			// handler ran — the footer then captured that entry as the "draft"
+			// and Down at the bottom of the history restored the last prompt
+			// instead of an empty line (you had to delete it before typing a
+			// new prompt). With historySize 0 readline's `_historyPrev` /
+			// `_historyNext` are no-ops and `rl.line` is still the user's draft.
+			historySize: 0,
 		});
 		this.rl.on('line', (line: string) => this._rememberLine(line));
 		this._input.on('keypress', this._keypressHandler);
