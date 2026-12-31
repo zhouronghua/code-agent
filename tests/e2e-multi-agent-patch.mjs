@@ -61,12 +61,17 @@ function startMock({ edit, vote = 1, commit = false, finalizeText }) {
 				reply({ role: 'assistant', content: finalizeText || 'Finalized. Changed foo.txt and verified it.' });
 				return;
 			}
-			if (prompt.includes('VOTE:')) {
+			if (prompt.includes('VERDICT:') || prompt.includes('VOTE:')) {
+				// Structured verdict with evidence: a PASS that cites nothing
+				// verifiable is downgraded to INCONCLUSIVE by the harness.
 				reply({
 					role: 'assistant',
 					content: vote > 0
-						? 'VOTE: +1\nReason: the change is correct and verified.'
-						: 'VOTE: -1\nReason: the change is not verified yet.',
+						? 'VERDICT: PASS\nReason: the change is correct and verified.\n'
+							+ 'CHECKS:\n- c1 | criterion: foo.txt has the fixed content | result: PASS '
+							+ '| expected: fixed | actual: fixed | evidence: foo.txt:1'
+						: 'VERDICT: FAIL\nReason: the change is not verified yet.\n'
+							+ 'ISSUES:\n- i1 | where: foo.txt:1 | problem: not verified | needs: verify the change',
 				});
 				return;
 			}
@@ -74,8 +79,18 @@ function startMock({ edit, vote = 1, commit = false, finalizeText }) {
 			if (last.role === 'tool') {
 				const toolText = String(last.content || '');
 				if (commit && !toolText.includes('worker commit')) {
+					// Only ever commit inside the slot's isolated workspace. A
+					// prompt without that line is NOT a work prompt — falling
+					// back to process.cwd() committed the developer's own repo
+					// (it happened: a review prompt fell through to this branch
+					// and `git add -A` swept the whole working tree into a
+					// "worker commit").
 					const m = /Your isolated workspace: (.+)/.exec(prompt);
-					const ws = m ? m[1].trim() : process.cwd();
+					if (!m) {
+						reply({ role: 'assistant', content: 'Changed foo.txt to the fixed content and verified it.' });
+						return;
+					}
+					const ws = m[1].trim();
 					reply({
 						role: 'assistant',
 						content: '',
@@ -96,8 +111,14 @@ function startMock({ edit, vote = 1, commit = false, finalizeText }) {
 				return;
 			}
 			if (edit) {
+				// Same guard as the commit branch: never write outside the slot
+				// workspace (a prompt without that line is not a work prompt).
 				const m = /Your isolated workspace: (.+)/.exec(prompt);
-				const ws = m ? m[1].trim() : process.cwd();
+				if (!m) {
+					reply({ role: 'assistant', content: 'Nothing to change; looks fine already.' });
+					return;
+				}
+				const ws = m[1].trim();
 				reply({
 					role: 'assistant',
 					content: '',

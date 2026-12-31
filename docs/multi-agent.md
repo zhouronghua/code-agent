@@ -1,9 +1,10 @@
-# Multi-Agent Workflow (3 isolated agents + 2-reviewer voting)
+# Multi-Agent Workflow (一拖 N: orchestrator + 3 isolated agents + 2-reviewer voting)
 
 `--multi-agent` runs a list of independent work items through **three isolated
 agent slots**. Each slot works on one item; the **other two** agents review it.
-A work is only finalized after **both reviewers vote `+1`**. A `-1` carries a
-reason that is fed back to the worker so it can improve and be re-reviewed.
+A work is only finalized after **both reviewers return `PASS`**. A `FAIL`
+carries concrete issues that are fed back to the worker so it can improve and
+be re-reviewed.
 
 **Multi-agent is the DEFAULT.** A single task still gets three agents: one
 works on it and the other two act as assistants, independently reviewing the
@@ -16,21 +17,47 @@ Round N (up to 3 works)
   slot 1 ── work w2 ──┤   each work is reviewed by the OTHER two slots
   slot 2 ── work w3 ──┘
         │
-        ├─ both reviewers +1 ──► worker finalizes
-        │                         gerrit: commit + push refs/for/<branch>
-        │                         gitee : branch + push + MR + `ci go` + monitor CI
+        ├─ both reviewers PASS ──► worker finalizes
+        │                          gerrit: commit + push refs/for/<branch>
+        │                          gitee : branch + push + MR + `ci go` + monitor CI
         │
-        └─ any reviewer -1 ────► reason fed back to worker → revise → re-review
-                                  (up to max_review_rounds; then status=rejected)
+        ├─ any reviewer FAIL ────► issues fed back to worker → revise → re-review
+        │                          (up to max_review_rounds; then status=rejected)
+        │
+        └─ INCONCLUSIVE ─────────► probe round: re-review the SAME output with the
+                                   reviewer's next_probe (the worker is NOT asked
+                                   to change code — nobody could verify it yet)
 
 Next round: remaining works (fewer than 3 → unassigned slots still exist and review)
 ```
+
+## Why this shape (一拖 N)
+
+The design follows the practice write-up *从单 Agent 到多 Agent*:
+
+- **A single agent loses focus.** Its context grows until decisions drift and
+  the goal wanders. Splitting the task keeps each agent's context short and its
+  decisions focused — at the cost of a few extra dispatches.
+- **大而全拆成小而精，调度为主.** One scheduler decomposes, dispatches and
+  aggregates; sub-agents do single-point work with a narrow scope.
+- **The scheduler only aggregates "conclusion + artifact paths".** It never
+  needs the domain detail, so its own context stays small.
+- **When NOT to use it.** A simple, single-point problem is better served by
+  ONE agent. `--auto-route` (or `multi_agent.auto_route: true`) routes those
+  prompts to the single-agent loop and keeps the 3-slot workflow for long /
+  cross-domain / cross-repo tasks.
 
 ## Usage
 
 ```bash
 # Default: one task → 1 worker + 2 reviewers
 code-agent "fix the dot kernel"
+
+# 一拖 N: let the orchestrator split ONE task into sub-tasks first
+code-agent --decompose "add 2D instruction support to triton"
+
+# Route simple prompts to the single-agent loop (only complex tasks go 3-slot)
+code-agent --auto-route "what does this flag do"
 
 # Positional tasks (each becomes a work item)
 code-agent "work 1" "work 2" "work 3"
@@ -40,6 +67,10 @@ code-agent --works-file works.json
 
 # Classic single-agent loop
 code-agent --no-multi-agent "single-agent task"
+
+# Review a finished run's audit trail (no id = list the traces on disk)
+code-agent --trace-show
+code-agent --trace-show <sessionId>
 
 # Isolation overrides
 code-agent \
@@ -208,7 +239,10 @@ cwd: /work/repo | root: /work/repo/.multi-agent | agent-1: WORKING w1 | agent-2:
 multi_agent:
   enabled: true             # default on; --no-multi-agent turns it off
   agents: 3
-  max_review_rounds: 3
+  max_review_rounds: 5      # maker-checker cap (was 3)
+  auto_route: false         # true = simple prompts run single-agent
+  decompose: false          # true = split one task into sub-tasks (一拖 N)
+  max_works: 3              # max sub-tasks the decomposition may produce
   isolation:
     mode: worktree
     root_dir: .multi-agent
@@ -224,6 +258,98 @@ multi_agent:
 ```
 
 CLI flags override the config file.
+
+## Review contract (PASS / FAIL / INCONCLUSIVE)
+
+A reviewer answers with a structured verdict, not a bare `+1`:
+
+```
+VERDICT: PASS | FAIL | INCONCLUSIVE
+Reason: <one line>
+CHECKS:
+- c1 | criterion: <what must hold> | result: PASS|FAIL | expected: <...> | actual: <...> | evidence: <file:line or cmd exit=0>
+ISSUES:
+- i1 | where: <file:line> | problem: <what is wrong> | needs: <what the worker must change>
+BLOCKED_BY: <only for INCONCLUSIVE: what you could not verify>
+NEXT_PROBE: <only for INCONCLUSIVE: the read-only check that would settle it>
+```
+
+The legacy `VOTE: +1` / `VOTE: -1` form is still parsed, so an older prompt or a
+model that ignores the format keeps working.
+
+| Rule | Why |
+|---|---|
+| **Only `PASS` approves.** `INCONCLUSIVE` is never an approval. | "nobody could verify it" must not read as "it is fine". |
+| **No evidence, no PASS.** A `PASS` that cites no check, no `file:line`, no command and no test tally is downgraded to `INCONCLUSIVE`. | A rubber-stamp review is worse than no gate. |
+| **Contradictions fail closed.** `VERDICT: PASS` next to a `-1` is a `FAIL`. | The conservative verdict wins. |
+| **The worker summary is a claim, not evidence.** The review prompt labels it that way and points the reviewer at the artifact files. | Anti-anchoring: the reviewer verifies instead of paraphrasing. |
+| **A revision that changes nothing stops the loop.** | Another round would repeat the same verdict. |
+| **At most 5 rounds** (`max_review_rounds`). | After the cap the work is reported, not spun forever. |
+
+### Graph branch: INCONCLUSIVE → probe round
+
+`INCONCLUSIVE` means *nobody could verify the work*, not *the work is wrong*.
+Sending it back to the worker as a code change is the wrong move, so the
+orchestrator takes a different branch: it re-reviews the **same** output with
+the reviewer's own `NEXT_PROBE` (one probe round per work). Only if the probe
+still cannot decide does the normal revise path run.
+
+## Scope + artifacts (小而精)
+
+- **Scope.** A work item may carry `scope: ['kurama', 'gcusim']`. The worker
+  prompt states it and tells the agent not to expand into other components —
+  another agent owns them.
+- **Artifacts on disk.** The worker writes its verification logs to
+  `<isolationRoot>/artifacts/<workId>/` (outside every slot workspace, so the
+  reviewers can read them). The review prompt points there: the reviewer reads
+  the files instead of trusting the summary.
+- **Dependencies.** A work item may carry `dependsOn: ['s1']`. Independent
+  works run in parallel in the same batch; a dependent work waits for the next
+  batch. A dependency that finished without approval **blocks** the dependent
+  (it would build on a missing input), and a dependency cycle is reported
+  instead of deadlocking.
+
+## 一拖 N: task decomposition
+
+`--decompose` (or `multi_agent.decompose: true`) adds one LLM call in front of
+the workflow: the orchestrator splits ONE task into a handful of narrow
+sub-tasks, each with its own `scope` and `dependsOn`, and the 3-slot workflow
+runs those. The reply is parsed tolerantly (fenced block, prose around the
+array, missing fields); an unparseable reply falls back to running the task as
+a single work item, so decomposition can never fail a run.
+
+## Routing: when is multi-agent worth it?
+
+`--auto-route` (or `multi_agent.auto_route: true`) sends simple, single-point
+prompts to the single-agent loop and keeps the 3-slot workflow for long /
+cross-domain / cross-repo tasks:
+
+| Prompt | Route |
+|---|---|
+| `什么是 multi-agent？` | single agent (short concept question) |
+| `fix the dot kernel` | single agent (short, single-point) |
+| `先编译 gcusim 然后验证 caps` | multi-agent (chain) |
+| `排查 kurama 的 gemm 指令并验证 gcusim 仿真结果` | multi-agent (cross-domain) |
+| `用多 agent 帮我做这个` | multi-agent (explicit) |
+| `/help` | single agent (slash command) |
+
+`--multi-agent` / `--no-multi-agent` always win over the heuristic.
+
+## Audit trail (trace)
+
+Every run writes an append-only trace next to the slot workspaces:
+
+```
+<isolationRoot>/trace/<sessionId>/
+  trace.jsonl    one event per line (crash-safe)
+  MARKDOWN.md    re-rendered after every append, for humans
+  meta.json      goal, works, isolation, result
+```
+
+Events: `task_start`, `step_start`, `dispatch`, `return`, `review`, `retry`,
+`decision`, `artifact`, `task_end`. The session hint prints the directory, and
+`code-agent --trace-show <sessionId>` prints the markdown plus a summary and
+the single next action; a bare `--trace-show` lists the traces on disk.
 
 ## Result
 
@@ -278,9 +404,11 @@ When a run ends with an error, the error is recorded on the session itself
 
 | File | Role |
 |---|---|
-| `src/vs/workbench/contrib/agent/common/agentMultiAgent.ts` | Isolation env, verdict parser, 3-slot orchestrator (pure, unit-testable) |
+| `src/vs/workbench/contrib/agent/common/agentMultiAgent.ts` | Isolation env, structured verdict parser + evidence gate, routing heuristic, 3-slot orchestrator with dependency graph (pure, unit-testable) |
+| `src/vs/workbench/contrib/agent/common/agentMultiAgentTrace.ts` | Append-only audit trail: JSONL + MARKDOWN + meta, summary, next action |
 | `src/vs/workbench/contrib/agent/common/agentMultiAgentTui.ts` | Pure split-screen layout: panes, status bar, width-aware text |
+| `vs-core/node-runtime/multiAgentPlanner.ts` | 一拖 N decomposition: prompt + tolerant JSON parser |
 | `vs-core/node-runtime/multiAgentRunner.ts` | Real `AgentLoop` slot runner: work / review / finalize prompts |
 | `vs-core/node-runtime/multiAgentTui.ts` | Live TUI controller (alternate screen, resize, throttled redraw) |
-| `vs-core/node-runtime/main.ts` | `--multi-agent` CLI flags + `runMultiAgentMode` |
-| `tests/multi-agent.test.ts` | Isolation, verdict parsing, voting/revision/rounds, prompts, TUI layout |
+| `vs-core/node-runtime/main.ts` | `--multi-agent` / `--decompose` / `--auto-route` / `--trace-show` + `runMultiAgentMode` |
+| `tests/multi-agent.test.ts` | Isolation, verdict parsing + gate, voting/revision/rounds, probe branch, dependencies, trace, decomposition, routing, prompts, TUI layout |

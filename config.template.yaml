@@ -272,7 +272,18 @@ rules:
 # multi_agent:
 #   enabled: true             # default on; --no-multi-agent turns it off
 #   agents: 3                 # number of isolated slots (default 3)
-#   max_review_rounds: 3      # review/revision rounds before a work is rejected
+#   max_review_rounds: 5      # review/revision rounds before a work is rejected
+#                             # (5 = maker-checker cap; a revision that changes
+#                             # nothing stops early instead of burning rounds)
+#   auto_route: false         # true = simple / single-point prompts run on the
+#                             # single-agent loop, only long / cross-domain /
+#                             # cross-repo tasks get the 3-slot workflow
+#                             # (--auto-route forces it on)
+#   decompose: false          # true = the orchestrator splits ONE task into
+#                             # sub-tasks first (一拖 N); one extra LLM call,
+#                             # falls back to a single work item on a bad reply
+#                             # (--decompose forces it on)
+#   max_works: 3              # max sub-tasks the decomposition may produce
 #   isolation:
 #     mode: worktree          # worktree | copy | dir | container
 #     root_dir: ""            # one workspace per slot lives under this dir;

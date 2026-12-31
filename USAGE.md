@@ -464,16 +464,41 @@ REPL 命令：
 - `/btw cancel` -- 取消当前正在执行的工具调用（长构建 / poll 等）
 - `exit` / `quit` -- 退出
 
-#### 多 agent 默认开启（3 槽位 + 双评审）
+#### 多 agent 默认开启（一拖 N：3 槽位 + 双评审）
 
 **默认就是多 agent 模式**：一个任务也会起 3 个隔离的 agent —— 1 个干活，另外 2 个
-作为助理**独立 review** 它的改动，两个都投 `+1` 才算通过；任一 `-1` 必须带理由，
-理由回灌给干活的 agent 返工（最多 `max_review_rounds` 轮）。
+作为助理**独立 review** 它的改动，两个都投 `PASS` 才算通过；任一 `FAIL` 必须带具体
+issue，理由回灌给干活的 agent 返工（最多 `max_review_rounds` 轮，默认 5）。
+
+设计依据（见 `docs/multi-agent.md`）：单 agent 上下文一长就失焦、目标走偏；把任务拆小、
+把决策集中，每个 agent 只在自己边界清晰的范围里干活，牺牲一点调度开销换质量。
 
 - 命令行：`code-agent "任务"` 直接走 3 槽位流程；多个任务 `code-agent "w1" "w2" "w3"`。
 - REPL：直接输入提示词即可，同样走 3 槽位流程（1 个 work → 1 worker + 2 reviewer）。
 - 关闭：`--no-multi-agent`，或 `config.yaml` 里 `multi_agent.enabled: false`。
 - `--batch` / `--parallel` 保持单 agent 语义（除非显式加 `--multi-agent`）。
+- **一拖 N 拆解**：`--decompose`（或 `multi_agent.decompose: true`）先让编排者把**一个**
+  任务拆成若干窄子任务（各自带 `scope` 与 `dependsOn`），再交给 3 槽位流程跑；拆解结果
+  解析失败就退回「整任务当一个 work」，不会让运行失败。
+- **什么时候用多 agent**：`--auto-route`（或 `multi_agent.auto_route: true`）把简单/单点
+  问题交给单 agent，只有长任务 / 跨领域 / 跨仓库任务才走 3 槽位；`--multi-agent` /
+  `--no-multi-agent` 永远优先于该启发式。
+- **评审契约**：`VERDICT: PASS | FAIL | INCONCLUSIVE` + `CHECKS:` / `ISSUES:` /
+  `BLOCKED_BY:` / `NEXT_PROBE:`（旧的 `VOTE: +1/-1` 仍兼容）。三条硬规则：
+  只有 `PASS` 算通过（`INCONCLUSIVE` 不是通过）；**没有证据的 PASS 会被降级成
+  `INCONCLUSIVE`**（无 check、无 `file:line`、无命令/测试计数）；`PASS` 与 `-1` 冲突时
+  取保守结论。`INCONCLUSIVE` 走**探针分支**：用 reviewer 给的 `NEXT_PROBE` 重审同一份
+  产出（不要求 worker 改代码），探针仍无法判定才回到返工路径。
+- **返工无新信息即停**：worker 返工后产出与上一轮完全一致时直接停止（不再空转剩余轮次）。
+- **依赖图**：work 可带 `dependsOn`；无依赖的并行跑，有依赖的等下一批；依赖未通过则
+  阻塞下游（不拿缺失的输入硬跑），依赖成环会报错而不是死锁。
+- **scope + 产物落盘**：work 可带 `scope`（如 `['kurama','gcusim']`），worker 提示词会
+  声明边界；worker 把验证日志写到 `<isolationRoot>/artifacts/<workId>/`（在槽位工作区
+  之外，reviewer 能读到），review 提示词明确「worker 的 summary 只是声明、不是证据」。
+- **审计留痕**：每次运行写 `<isolationRoot>/trace/<sessionId>/{trace.jsonl,MARKDOWN.md,meta.json}`
+  （事件：task_start/step_start/dispatch/return/review/retry/decision/artifact/task_end）。
+  `code-agent --trace-show <sessionId>` 打印该次运行的 markdown + 统计 + 下一步动作；
+  不带 id 则列出磁盘上的 trace。
 - **通过（APPROVED）一定产出真实 patch**：finalize 会把槽位工作区的 diff 导出到
   `<isolationRoot>/patches/<workId>.patch` 并在结果里打印路径；工作区没有任何改动时
   不会报 APPROVED（报 `no changes in the isolated workspace — nothing to patch`）。

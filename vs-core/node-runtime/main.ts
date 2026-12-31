@@ -101,7 +101,20 @@ import {
 	IWorkItem,
 	IMultiAgentEvent,
 	IMultiAgentResult,
+	shouldUseMultiAgent,
 } from '../../src/vs/workbench/contrib/agent/common/agentMultiAgent';
+import {
+	MultiAgentTrace,
+	traceDirFor,
+	findTraceDir,
+	listTraceDirs,
+	readTraceEvents,
+	readTraceMeta,
+	renderTraceMarkdown,
+	summarizeTrace,
+	nextTraceAction,
+} from '../../src/vs/workbench/contrib/agent/common/agentMultiAgentTrace';
+import { decomposeTask } from './multiAgentPlanner';
 import { AgentLoopSlotRunner } from './multiAgentRunner';
 import { MultiAgentTui } from './multiAgentTui';
 import { PinnedFooter } from './pinnedFooter';
@@ -761,6 +774,12 @@ interface CLIOptions {
 	isolationEnv?: string;
 	/** --no-tui: disable the split-screen multi-agent UI (plain line logs). */
 	noTui?: boolean;
+	/** --decompose: let the orchestrator split one task into sub-tasks (一拖 N). */
+	decompose?: boolean;
+	/** --auto-route: route simple prompts to the single-agent loop. */
+	autoRoute?: boolean;
+	/** --trace-show [sessionId]: print a run's audit trail (no id = list them). */
+	traceShow?: string;
 }
 
 function parseArgs(): CLIOptions {
@@ -864,6 +883,20 @@ function parseArgs(): CLIOptions {
 			case '--no-tui':
 				opts.noTui = true;
 				break;
+			case '--decompose':
+				opts.decompose = true;
+				break;
+			case '--auto-route':
+				opts.autoRoute = true;
+				break;
+			case '--trace-show': {
+				// Optional id: `--trace-show <id>` prints that run, a bare
+				// `--trace-show` lists the traces under the isolation root.
+				const next = args[i + 1];
+				if (next !== undefined && !next.startsWith('-')) { opts.traceShow = next; i++; }
+				else opts.traceShow = '';
+				break;
+			}
 			case '--profiles':
 				opts.showProfiles = true;
 				break;
@@ -1021,6 +1054,12 @@ Options:
   --library-paths <a,b>       Extra LD_LIBRARY_PATH entries for every agent env
   --isolation-env <K=V,K=V>   Extra env vars applied to every agent env
   --no-tui                    Disable the split-screen multi-agent UI
+  --decompose                 Let the orchestrator split one task into sub-tasks
+                              (一拖 N) before dispatching them
+  --auto-route                Route simple / single-point prompts to the
+                              single-agent loop instead of spawning 3 agents
+  --trace-show [sessionId]    Print a multi-agent run's audit trail (no id =
+                              list the traces on disk)
   --profile <name>            Use a specific config profile
   --profiles                  List available config profiles
   --skills                    List loaded skills
@@ -1483,6 +1522,28 @@ async function runParallelMode(tasks: string[], resolved: ResolvedConfig, memory
 // Multi-agent workflow mode (--multi-agent)
 // ---------------------------------------------------------------------------
 
+/**
+ * Should this prompt go through the multi-agent workflow?
+ *
+ * `--multi-agent` / `--no-multi-agent` always win. Otherwise the config decides:
+ * with `multi_agent.auto_route: true` a simple, single-point prompt runs on the
+ * single-agent loop (shorter context, no 3x overhead) and only long /
+ * cross-domain / cross-repo tasks get the 一拖 N workflow. With auto-routing
+ * off (the default) every prompt is multi-agent, as before.
+ */
+function routeToMultiAgent(opts: CLIOptions, resolved: ResolvedConfig, prompt: string): boolean {
+	if (opts.multiAgent === true) return true;
+	if (opts.multiAgent === false) return false;
+	if (!resolved.multiAgent.enabled) return false;
+	const autoRoute = opts.autoRoute === true || resolved.multiAgent.autoRoute;
+	if (!autoRoute) return true;
+	const decision = shouldUseMultiAgent(prompt);
+	if (!decision.useMultiAgent) {
+		console.log(`${C.dim}[ROUTE] single-agent: ${decision.reason}${C.reset}`);
+	}
+	return decision.useMultiAgent;
+}
+
 /** Load work items from --works-file (JSON array) or the positional tasks. */
 function loadWorkItems(opts: CLIOptions): IWorkItem[] {
 	if (opts.worksFile) {
@@ -1731,6 +1792,30 @@ async function runMultiAgentMode(
 	const { config, llmProvider } = await createServices(resolved, opts.memory, opts);
 	const startedAt = Date.now();
 
+	// ---- 一拖 N: let the orchestrator split ONE task into sub-tasks ----
+	//
+	// The 3-slot workflow alone is "N peers": it takes work items as given. With
+	// decomposition on, one extra LLM call turns a single task into a handful of
+	// narrow sub-tasks (each with its own scope and dependencies), so every
+	// sub-agent works on a small, focused problem instead of one agent carrying
+	// the whole context. A reply that cannot be parsed falls back to the single
+	// work item — decomposition never fails a run.
+	const wantDecompose = opts.decompose === true || resolved.multiAgent.decompose;
+	if (wantDecompose && works.length === 1 && !opts.worksFile && !resumedState) {
+		const task = works[0].description;
+		const subWorks = await decomposeTask(task, llmProvider, config, {
+			maxWorks: resolved.multiAgent.maxWorks,
+			cwd: process.cwd(),
+		});
+		if (subWorks.length > 0) {
+			console.log(`${C.magenta}[DECOMPOSE]${C.reset} ${works.length} task → ${subWorks.length} sub-task(s): `
+				+ subWorks.map(w => `${w.id}${w.dependsOn ? `(after ${w.dependsOn.join(',')})` : ''}`).join(', '));
+			works = subWorks;
+		} else {
+			console.log(`${C.dim}[DECOMPOSE]${C.reset} no usable split — running the task as one work item${C.reset}`);
+		}
+	}
+
 	// Per-work state, kept in sync from the orchestrator events so the session
 	// saved on exit (including Ctrl+C) knows exactly where the run stopped.
 	const workStates = new Map<string, IMultiAgentWorkState>();
@@ -1848,6 +1933,8 @@ async function runMultiAgentMode(
 	const printSessionHint = (): void => {
 		console.log(`${C.magenta}[SESSION]${C.reset} multi-agent session ${C.bold}${sessionId}${C.reset}`
 			+ ` — continue with \`code-agent --session ${sessionId}\``);
+		console.log(`${C.dim}[TRACE]${C.reset} ${traceDirFor(isolation.rootDir, sessionId)}`
+			+ ` — review with \`code-agent --trace-show ${sessionId}\``);
 	};
 
 	// Printed BEFORE the TUI takes over the screen: the alternate screen is
@@ -1921,10 +2008,23 @@ async function runMultiAgentMode(
 		}
 		renderEvent(event);
 	};
+	// Audit trail: append-only JSONL + MARKDOWN under <isolationRoot>/trace/<id>.
+	// Every dispatch / return / review / retry / decision is recorded so a run
+	// can be reviewed afterwards (`--trace-show <sessionId>`) and resumed.
+	const trace = new MultiAgentTrace(traceDirFor(isolation.rootDir, sessionId), {
+		taskId: sessionId,
+		goal: works.map(w => w.title).join('; '),
+		startedAt: new Date(startedAt).toISOString(),
+		agents: ma.agents,
+		isolation: { mode: isolation.mode, rootDir: isolation.rootDir },
+		works: works.map(w => ({ id: w.id, title: w.title })),
+	});
+
 	orchestrator = new MultiAgentOrchestrator({
 		agentCount: ma.agents,
 		maxReviewRounds: opts.maxReviewRounds || ma.maxReviewRounds,
 		isolation,
+		trace,
 		runnerFactory: (slot) => {
 			const runner = new AgentLoopSlotRunner(slot, {
 				config,
@@ -2531,6 +2631,48 @@ async function main() {
 		return;
 	}
 
+	// ---- Multi-agent audit trail (headless, no LLM call) ----
+	// `--trace-show <sessionId>` prints one run's trace (JSONL → markdown) plus
+	// the single next action; a bare `--trace-show` lists the traces on disk.
+	if (opts.traceShow !== undefined) {
+		const root = buildIsolationSpec(opts, resolved.multiAgent, process.cwd()).rootDir;
+		if (!opts.traceShow) {
+			const dirs = listTraceDirs(root);
+			if (dirs.length === 0) {
+				console.log(`${C.dim}No multi-agent traces under ${root}/trace${C.reset}`);
+			} else {
+				console.log(`${C.bold}Multi-agent traces${C.reset} (${root}/trace)`);
+				for (const dir of dirs) {
+					const meta = readTraceMeta(dir);
+					const events = readTraceEvents(dir);
+					const sum = summarizeTrace(events);
+					console.log(`  ${nodePath.basename(dir)}  ${sum.result}  `
+						+ `${sum.pass}/${sum.reviews} pass  ${sum.retries} retry  `
+						+ `${C.dim}${meta?.goal ? oneLineText(meta.goal, 60) : ''}${C.reset}`);
+				}
+			}
+			return;
+		}
+		const dir = findTraceDir(root, opts.traceShow);
+		if (!dir) {
+			console.error(`${C.red}[TRACE]${C.reset} no trace for "${opts.traceShow}" under ${root}/trace`);
+			process.exitCode = 1;
+			return;
+		}
+		const events = readTraceEvents(dir);
+		const meta = readTraceMeta(dir) || {
+			taskId: opts.traceShow, goal: opts.traceShow, startedAt: '', agents: 0,
+			isolation: { mode: '?', rootDir: root }, works: [],
+		};
+		console.log(renderTraceMarkdown(events, meta));
+		const sum = summarizeTrace(events);
+		console.log(`${C.dim}summary: ${sum.steps} step(s), ${sum.dispatches} dispatch(es), `
+			+ `${sum.reviews} review(s) (${sum.pass} pass / ${sum.fail} fail / ${sum.inconclusive} inconclusive), `
+			+ `${sum.retries} retry(es), ${sum.decisions} decision(s), ${sum.artifacts} artifact(s)${C.reset}`);
+		console.log(`${C.bold}next:${C.reset} ${nextTraceAction(events)}`);
+		return;
+	}
+
 	// ---- Langfuse observability (opt-in; fail-open) ----
 	// Resolved from LANGFUSE_* env vars / config.yaml `tracing:` / --tracing.
 	// Runs for every execution mode, but not for the info-only commands above.
@@ -2549,8 +2691,13 @@ async function main() {
 	const multiAgentOn = opts.multiAgent === true
 		|| (opts.multiAgent !== false && resolved.multiAgent.enabled && !opts.batch && !opts.parallel);
 	if (multiAgentOn && (opts.tasks.length > 0 || opts.worksFile)) {
-		await runMultiAgentMode(opts, resolved, skillsLoader);
-		return;
+		// With auto-routing on, a single simple prompt goes to the single-agent
+		// loop instead of spawning three agents (see shouldUseMultiAgent).
+		const singleTask = !opts.worksFile && opts.tasks.length === 1 ? opts.tasks[0] : undefined;
+		if (singleTask === undefined || routeToMultiAgent(opts, resolved, singleTask)) {
+			await runMultiAgentMode(opts, resolved, skillsLoader);
+			return;
+		}
 	}
 	// `--session <id>` / `--resume` on a multi-agent session (no new task) must
 	// continue the workflow from its breakpoint, not fall into the single-agent
@@ -3392,7 +3539,7 @@ async function main() {
 	const runAgentTask = async (task: string): Promise<void> => {
 		agentIsRunning = true;
 		try {
-			if (replMultiAgent) {
+			if (replMultiAgent && routeToMultiAgent(opts, resolved, task)) {
 				await runMultiAgentForTask(task);
 			} else {
 				await processTask(task);

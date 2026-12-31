@@ -34,6 +34,7 @@ import {
 	IReviewDecision,
 	IWorkItem,
 	IWorkOutput,
+	gateReviewDecision,
 	parseReviewVerdict,
 } from 'vs/workbench/contrib/agent/common/agentMultiAgent';
 import { AgentMode, IAgentConfig, MessageRole } from 'vs/workbench/services/agent/common/agentModels';
@@ -57,8 +58,23 @@ export interface IAgentLoopRunnerOptions {
 // Prompt builders (exported so tests can assert the contract)
 // ---------------------------------------------------------------------------
 
+/**
+ * Shared per-work artifact directory.
+ *
+ * Lives next to the slot workspaces (`<isolationRoot>/artifacts/<workId>/`),
+ * NOT inside one: the reviewer runs in its own isolated workspace and could
+ * never read a file the worker wrote into its own. This is the one controlled
+ * exception to "stay inside your workspace" — the worker writes its logs here
+ * and the reviewers read them, so a review is based on evidence instead of the
+ * worker's own summary ("主 Agent 只收结论 + 产物路径").
+ */
+export function workArtifactsDir(env: AgentEnvironment, workId: string): string {
+	return nodePath.join(nodePath.dirname(env.workspaceDir), 'artifacts', workId);
+}
+
 export function buildWorkPrompt(work: IWorkItem, env: AgentEnvironment, feedback?: string, previousOutput?: IWorkOutput): string {
 	const lines: string[] = [];
+	const artifacts = workArtifactsDir(env, work.id);
 	lines.push(`You are ${env.name}, one of three isolated agents.`);
 	lines.push(`Your isolated workspace: ${env.workspaceDir}`);
 	lines.push(`Isolation env: HOME=${env.env.HOME} AGENT_HOME=${env.env.AGENT_HOME}`
@@ -69,6 +85,12 @@ export function buildWorkPrompt(work: IWorkItem, env: AgentEnvironment, feedback
 	lines.push(work.description);
 	if (work.repo) lines.push(`Repository: ${work.repo}`);
 	if (work.branch) lines.push(`Target branch: ${work.branch}`);
+	if (work.scope && work.scope.length > 0) {
+		lines.push('');
+		lines.push('## Scope (stay inside it)');
+		lines.push(`This sub-task is scoped to: ${work.scope.join(', ')}.`);
+		lines.push('Do not expand into other components — another agent owns them.');
+	}
 	lines.push('');
 	lines.push('## Rules');
 	lines.push(`- Work ONLY inside your isolated workspace (${env.workspaceDir}). Never touch another agent's workspace.`);
@@ -76,11 +98,21 @@ export function buildWorkPrompt(work: IWorkItem, env: AgentEnvironment, feedback
 	lines.push('- Verify your change (build/tests) before reporting.');
 	lines.push('- Do NOT push to Gerrit/Gitee yet: two other agents must review and vote +1 first.');
 	lines.push('- Finish with a concise summary of what you changed and how you verified it.');
+	lines.push('');
+	lines.push('## Success criteria');
+	lines.push('- State in one line what "done" means for this work item, then make the change satisfy it.');
+	lines.push('- Every claim in your summary must be backed by something a reviewer can re-check:');
+	lines.push('  a file:line, a command and its exit code, or a log file.');
+	lines.push('');
+	lines.push('## Artifacts on disk');
+	lines.push(`- Write your verification log to ${artifacts}/ (e.g. build.log, test.log).`);
+	lines.push('- Report the artifact paths in your summary. The reviewers read those files,');
+	lines.push('  not just your words — a summary nobody can verify is not evidence.');
 
 	if (feedback) {
 		lines.push('');
 		lines.push('## Revision requested');
-		lines.push('The other two agents reviewed your work and rejected it with these reasons:');
+		lines.push('The other two agents reviewed your work and did not approve it:');
 		lines.push(feedback);
 		if (previousOutput?.summary) {
 			lines.push('');
@@ -94,19 +126,30 @@ export function buildWorkPrompt(work: IWorkItem, env: AgentEnvironment, feedback
 		}
 		lines.push('');
 		lines.push('Address every point above, re-verify, and report the updated result.');
+		lines.push('A revision that changes nothing is stopped instead of re-reviewed.');
 	}
 	return lines.join('\n');
 }
 
-export function buildReviewPrompt(work: IWorkItem, output: IWorkOutput, reviewerName: string, workerName: string): string {
+export function buildReviewPrompt(
+	work: IWorkItem,
+	output: IWorkOutput,
+	reviewerName: string,
+	workerName: string,
+	artifactsDir?: string,
+	hint?: string,
+): string {
 	const lines: string[] = [];
-	lines.push(`You are ${reviewerName}, a reviewer. You are reviewing the work done by ${workerName}.`);
+	lines.push(`You are ${reviewerName}, an independent reviewer. You are reviewing the work done by ${workerName}.`);
 	lines.push('This is a READ-ONLY review: do not modify any files.');
 	lines.push('');
 	lines.push(`## Work item: ${work.title} (${work.id})`);
 	lines.push(work.description);
+	if (work.scope && work.scope.length > 0) {
+		lines.push(`Scope: ${work.scope.join(', ')}`);
+	}
 	lines.push('');
-	lines.push('## Worker summary');
+	lines.push('## What the worker claims (a claim, NOT evidence)');
 	lines.push(output.summary || '(no summary)');
 	if (output.error) {
 		lines.push('');
@@ -123,15 +166,38 @@ export function buildReviewPrompt(work: IWorkItem, output: IWorkOutput, reviewer
 		lines.push('## Artifacts');
 		lines.push(output.artifacts.join('\n'));
 	}
+	if (artifactsDir) {
+		lines.push('');
+		lines.push('## Artifacts on disk');
+		lines.push(`The worker was asked to write its verification logs to ${artifactsDir}/`);
+		lines.push('Read them yourself — do not take the summary at its word.');
+	}
+	if (hint) {
+		lines.push('');
+		lines.push('## Probe round');
+		lines.push(hint);
+		lines.push('This round re-reviews the SAME output: the worker was not asked to change anything.');
+	}
 	lines.push('');
 	lines.push('## Your task');
-	lines.push('Decide whether the work is correct, complete, and safe to finalize.');
-	lines.push('Reply with exactly one verdict line, then a reason:');
-	lines.push('VOTE: +1');
-	lines.push('Reason: <why it is acceptable>');
-	lines.push('or');
-	lines.push('VOTE: -1');
-	lines.push('Reason: <what must be fixed>');
+	lines.push('Verify the work yourself: check the diff, read the artifacts, and re-run a');
+	lines.push('read-only command if you need to. A PASS with no evidence is rejected by the');
+	lines.push('harness, so cite what you actually checked.');
+	lines.push('');
+	lines.push('Reply with exactly this shape:');
+	lines.push('VERDICT: PASS | FAIL | INCONCLUSIVE');
+	lines.push('Reason: <one line>');
+	lines.push('CHECKS:');
+	lines.push('- c1 | criterion: <what must hold> | result: PASS|FAIL | expected: <...> | actual: <...> | evidence: <file:line or cmd exit=0>');
+	lines.push('ISSUES:');
+	lines.push('- i1 | where: <file:line> | problem: <what is wrong> | needs: <what the worker must change>');
+	lines.push('BLOCKED_BY: <only for INCONCLUSIVE: what you could not verify>');
+	lines.push('NEXT_PROBE: <only for INCONCLUSIVE: the read-only check that would settle it>');
+	lines.push('');
+	lines.push('Rules:');
+	lines.push('- PASS only when every required criterion has verifiable evidence.');
+	lines.push('- FAIL when a criterion is not met or the evidence contradicts the claim; ISSUES must be concrete.');
+	lines.push('- INCONCLUSIVE when you cannot verify (missing evidence, blocked environment) — it is NOT a pass.');
 	return lines.join('\n');
 }
 
@@ -448,12 +514,17 @@ export class AgentLoopSlotRunner implements IAgentSlotRunner {
 		};
 	}
 
-	async review(work: IWorkItem, output: IWorkOutput): Promise<IReviewDecision> {
-		this._log(`reviewing ${work.id}`);
-		const prompt = buildReviewPrompt(work, output, this._slot.name, 'the worker');
+	async review(work: IWorkItem, output: IWorkOutput, hint?: string): Promise<IReviewDecision> {
+		this._log(`reviewing ${work.id}${hint ? ' (probe round)' : ''}`);
+		const artifactsDir = workArtifactsDir(this._slot.environment, work.id);
+		const prompt = buildReviewPrompt(work, output, this._slot.name, 'the worker', artifactsDir, hint);
 		const { text } = await this._runPrompt(prompt, AgentMode.Ask, `review ${work.id}`);
-		const decision = parseReviewVerdict(text);
-		this._log(`reviewed ${work.id}: ${decision.vote > 0 ? '+1' : '-1'}`);
+		// "No evidence, no PASS": a PASS that cites nothing verifiable is
+		// downgraded to INCONCLUSIVE, so a rubber-stamp review can never let a
+		// work through.
+		const decision = gateReviewDecision(parseReviewVerdict(text), text);
+		const verdict = decision.verdict ?? (decision.vote > 0 ? 'pass' : 'fail');
+		this._log(`reviewed ${work.id}: ${verdict.toUpperCase()}`);
 		return decision;
 	}
 

@@ -138,6 +138,9 @@ interface ConfigFile {
 		enabled?: boolean;
 		agents?: number;
 		max_review_rounds?: number;
+		auto_route?: boolean;
+		decompose?: boolean;
+		max_works?: number;
 		isolation?: {
 			mode?: string;
 			root_dir?: string;
@@ -155,8 +158,30 @@ export interface MultiAgentConfig {
 	enabled: boolean;
 	/** Number of isolated agent slots (default 3). */
 	agents: number;
-	/** Max review rounds per work before it is marked rejected (default 3). */
+	/**
+	 * Max review rounds per work before it is marked rejected (default 5).
+	 *
+	 * Five is the maker-checker cap: after five FAIL → fix → re-check rounds
+	 * without new information the loop stops and reports instead of spinning.
+	 */
 	maxReviewRounds: number;
+	/**
+	 * Route simple / single-point prompts to the single-agent loop (default off).
+	 *
+	 * The practice write-up is explicit: a simple problem is better served by
+	 * ONE agent, and only long / cross-domain / cross-repo tasks need the
+	 * 一拖 N workflow. Off by default so the current "multi-agent for every
+	 * prompt" behaviour is unchanged; turn it on to get the routing rule.
+	 */
+	autoRoute: boolean;
+	/**
+	 * Let the orchestrator split one task into sub-tasks before dispatching
+	 * (一拖 N, default off). One extra LLM call; falls back to a single work
+	 * item when the split cannot be parsed.
+	 */
+	decompose: boolean;
+	/** Max sub-tasks the decomposition may produce (default 3). */
+	maxWorks: number;
 	isolation: {
 		mode: 'worktree' | 'copy' | 'dir' | 'container';
 		rootDir: string;
@@ -317,6 +342,9 @@ function parseYaml(text: string): ConfigFile {
 				if (k === 'enabled') result.multi_agent.enabled = val === 'true' || val === '1' || val === 'yes';
 				else if (k === 'agents') result.multi_agent.agents = parseInt(val, 10);
 				else if (k === 'max_review_rounds') result.multi_agent.max_review_rounds = parseInt(val, 10);
+				else if (k === 'auto_route') result.multi_agent.auto_route = val === 'true' || val === '1' || val === 'yes';
+				else if (k === 'decompose') result.multi_agent.decompose = val === 'true' || val === '1' || val === 'yes';
+				else if (k === 'max_works') result.multi_agent.max_works = parseInt(val, 10);
 				continue;
 			}
 			if (indent === 4 && inMultiAgentIsolation) {
@@ -815,7 +843,10 @@ export function loadConfig(cliProfile?: string): ResolvedConfig {
 		enabled: ma?.enabled !== false,
 		agents: typeof ma?.agents === 'number' && ma.agents > 0 ? ma.agents : 3,
 		maxReviewRounds: typeof ma?.max_review_rounds === 'number' && ma.max_review_rounds > 0
-			? ma.max_review_rounds : 3,
+			? ma.max_review_rounds : 5,
+		autoRoute: ma?.auto_route === true,
+		decompose: ma?.decompose === true,
+		maxWorks: typeof ma?.max_works === 'number' && ma.max_works > 0 ? ma.max_works : 3,
 		isolation: {
 			mode: maMode === 'copy' || maMode === 'dir' || maMode === 'container' || maMode === 'worktree'
 				? maMode : 'worktree',

@@ -356,6 +356,22 @@ export interface IWorkItem {
 	readonly repo?: string;
 	/** Target branch (Gerrit refs/for/<branch>, Gitee MR target). */
 	readonly branch?: string;
+	/**
+	 * Capability / skill scope of this sub-task (e.g. `['kurama', 'gcusim']`).
+	 *
+	 * The 一拖 N rule is "each sub-agent loads only its own skills + the common
+	 * ones": a narrow scope keeps the sub-agent's context short and its
+	 * decisions focused. It is passed to the worker prompt and to the trace.
+	 */
+	readonly scope?: readonly string[];
+	/**
+	 * Ids of works that must finish before this one may start.
+	 *
+	 * Independent works (no `dependsOn`) run in parallel in the same batch;
+	 * a dependent work waits for the next batch. A dependency that failed
+	 * blocks the dependent instead of running it on a missing input.
+	 */
+	readonly dependsOn?: readonly string[];
 	readonly metadata?: Record<string, unknown>;
 }
 
@@ -371,9 +387,20 @@ export interface IReviewVerdict {
 	readonly reviewerSlot: number;
 	readonly reviewerName: string;
 	readonly workId: string;
+	/** Binary vote: pass → +1, fail/inconclusive → -1. */
 	readonly vote: 1 | -1;
+	/** Structured verdict; `inconclusive` is NEVER an approval. */
+	readonly verdict: ReviewVerdictKind;
 	readonly reason: string;
 	readonly round: number;
+	/** Per-criterion checks the reviewer reported (maker-checker contract). */
+	readonly checks?: readonly IReviewCheck[];
+	/** Concrete issues the worker must fix (FAIL). */
+	readonly issues?: readonly IReviewIssue[];
+	/** What blocked a verdict (INCONCLUSIVE). */
+	readonly blockedBy?: string;
+	/** The probe the reviewer asked for (INCONCLUSIVE → probe round). */
+	readonly nextProbe?: string;
 }
 
 export interface IFinalizeResult {
@@ -395,9 +422,51 @@ export interface IFinalizeResult {
 	readonly error?: string;
 }
 
+/**
+ * A reviewer's verdict.
+ *
+ * `pass` / `fail` are the classic +1 / -1. `inconclusive` is the third state
+ * the maker-checker contract needs: the reviewer could not verify the work
+ * (missing evidence, blocked environment, ambiguous criterion). It is NOT an
+ * approval — an inconclusive review never lets a work through, and it is
+ * reported separately so the orchestrator can tell "the work is wrong" from
+ * "nobody could check it".
+ */
+export type ReviewVerdictKind = 'pass' | 'fail' | 'inconclusive';
+
+/** One criterion the reviewer checked, with the evidence behind it. */
+export interface IReviewCheck {
+	readonly id?: string;
+	readonly criterion: string;
+	readonly result: 'pass' | 'fail' | 'unknown';
+	readonly expected?: string;
+	readonly actual?: string;
+	readonly evidence?: string;
+}
+
+/** One concrete problem the worker has to fix. */
+export interface IReviewIssue {
+	readonly id?: string;
+	readonly where?: string;
+	readonly problem: string;
+	readonly needs?: string;
+}
+
 export interface IReviewDecision {
+	/** Binary vote kept for compatibility: pass → +1, fail/inconclusive → -1. */
 	readonly vote: 1 | -1;
+	/** Structured verdict; defaults to pass/fail derived from `vote`. */
+	readonly verdict?: ReviewVerdictKind;
 	readonly reason: string;
+	readonly checks?: readonly IReviewCheck[];
+	readonly issues?: readonly IReviewIssue[];
+	readonly blockedBy?: string;
+	readonly nextProbe?: string;
+}
+
+/** The verdict of a decision, defaulting to the binary vote when absent. */
+export function decisionVerdict(decision: IReviewDecision): ReviewVerdictKind {
+	return decision.verdict ?? (decision.vote === 1 ? 'pass' : 'fail');
 }
 
 /**
@@ -408,8 +477,14 @@ export interface IReviewDecision {
 export interface IAgentSlotRunner {
 	/** Do the work (or revise it when `feedback` is present). */
 	runWork(work: IWorkItem, feedback?: string, previousOutput?: IWorkOutput): Promise<IWorkOutput>;
-	/** Review another agent's work. Must be read-only. */
-	review(work: IWorkItem, output: IWorkOutput): Promise<IReviewDecision>;
+	/**
+	 * Review another agent's work. Must be read-only.
+	 *
+	 * `hint` is set on a probe round: the previous review was INCONCLUSIVE and
+	 * the reviewer asked for a specific probe, so this round re-reviews the SAME
+	 * output with that probe instead of asking the worker to change code.
+	 */
+	review(work: IWorkItem, output: IWorkOutput, hint?: string): Promise<IReviewDecision>;
 	/** Finalize an approved work (Gerrit patch / Gitee MR + CI). */
 	finalize(work: IWorkItem, output: IWorkOutput): Promise<IFinalizeResult>;
 	/**
@@ -444,28 +519,139 @@ export type AgentSlotRunnerFactory = (slot: {
 const PLUS_ONE = /(^|[^\w])\+1([^\w]|$)/;
 const MINUS_ONE = /(^|[^\w])-1([^\w]|$)/;
 
+/** `VERDICT: PASS|FAIL|INCONCLUSIVE` (also `判定：` / `结论：`). */
+function parseVerdictWord(raw: string): ReviewVerdictKind | undefined {
+	const m = /(?:^|\n)\s*(?:verdict|判定|结论)\s*[:：]\s*([A-Za-z\u4e00-\u9fff]+)/i.exec(raw);
+	if (!m) return undefined;
+	const w = m[1].toLowerCase();
+	if (w.startsWith('pass') || w === '通过') return 'pass';
+	if (w.startsWith('fail') || w === '不通过' || w === '失败') return 'fail';
+	if (w.startsWith('inconclusive') || w === '无法判定' || w === '不确定') return 'inconclusive';
+	return undefined;
+}
+
+/** The more conservative of two verdicts (fail > inconclusive > pass). */
+function conservativeVerdict(a: ReviewVerdictKind, b: ReviewVerdictKind): ReviewVerdictKind {
+	const rank: Record<ReviewVerdictKind, number> = { pass: 0, inconclusive: 1, fail: 2 };
+	return rank[a] >= rank[b] ? a : b;
+}
+
+/** Lines of a `CHECKS:` / `ISSUES:` block, up to the next blank line or header. */
+function sectionLines(raw: string, header: RegExp): string[] {
+	const out: string[] = [];
+	let inSection = false;
+	for (const line of raw.split(/\r?\n/)) {
+		if (header.test(line)) { inSection = true; continue; }
+		if (!inSection) continue;
+		if (/^\s*$/.test(line)) { if (out.length > 0) break; continue; }
+		if (/^\s*(?:checks?|issues?|blocked[_-]?by|next[_-]?probe|verdict|vote|reason|判定|结论|理由)\s*[:：]/i.test(line)) break;
+		out.push(line);
+	}
+	return out;
+}
+
 /**
- * Parse a reviewer's reply into a +1 / -1 verdict plus a reason.
+ * Split one bullet into `key: value` fields.
  *
- * Fail-closed: a reply that does not clearly say `+1` is treated as `-1`, so a
- * reviewer that rambles without approving can never let a work through.
+ * `- c1 | criterion: dot matches | result: PASS | evidence: tests/test_dot.py:42 exit=0`
+ * → `{ id: 'c1', criterion: 'dot matches', result: 'PASS', evidence: 'tests/test_dot.py:42 exit=0' }`
+ *
+ * Only the FIRST colon of each `|`-separated part is the separator, so a value
+ * that itself contains a colon (`tests/test_dot.py:42`) survives intact.
+ */
+function parseBulletFields(line: string): Record<string, string> {
+	const body = line.replace(/^\s*[-*•]\s*/, '').trim();
+	const fields: Record<string, string> = {};
+	for (const part of body.split('|')) {
+		const idx = part.indexOf(':');
+		if (idx < 0) {
+			const bare = part.trim();
+			if (bare && !fields._) fields._ = bare;
+			continue;
+		}
+		const key = part.slice(0, idx).trim().toLowerCase().replace(/[\s_-]+/g, '');
+		const value = part.slice(idx + 1).trim();
+		if (key) fields[key] = value;
+	}
+	return fields;
+}
+
+function parseCheckResult(value: string | undefined): 'pass' | 'fail' | 'unknown' {
+	const v = (value || '').trim().toLowerCase();
+	if (!v) return 'unknown';
+	if (v.startsWith('pass') || v === 'ok' || v === '通过') return 'pass';
+	if (v.startsWith('fail') || v === '不通过' || v === '失败') return 'fail';
+	return 'unknown';
+}
+
+function parseChecks(raw: string): IReviewCheck[] {
+	const checks: IReviewCheck[] = [];
+	for (const line of sectionLines(raw, /^\s*checks?\s*[:：]/i)) {
+		const f = parseBulletFields(line);
+		const criterion = f.criterion || f._ || '';
+		if (!criterion) continue;
+		checks.push({
+			id: f.id,
+			criterion,
+			result: parseCheckResult(f.result),
+			expected: f.expected,
+			actual: f.actual,
+			evidence: f.evidence,
+		});
+	}
+	return checks;
+}
+
+function parseIssues(raw: string): IReviewIssue[] {
+	const issues: IReviewIssue[] = [];
+	for (const line of sectionLines(raw, /^\s*issues?\s*[:：]/i)) {
+		const f = parseBulletFields(line);
+		const problem = f.problem || f._ || '';
+		if (!problem) continue;
+		issues.push({ id: f.id, where: f.where, problem, needs: f.needs });
+	}
+	return issues;
+}
+
+/** A single-line scalar field such as `BLOCKED_BY: ...` / `NEXT_PROBE: ...`. */
+function parseScalar(raw: string, names: string[]): string | undefined {
+	const rx = new RegExp(`^\\s*(?:${names.join('|')})\\s*[:：]\\s*(.+)$`, 'im');
+	const m = rx.exec(raw);
+	const v = m?.[1]?.trim();
+	return v && !/^(none|null|n\/a|-)$/i.test(v) ? v : undefined;
+}
+
+/**
+ * Parse a reviewer's reply into a structured verdict.
+ *
+ * Accepts both the classic `VOTE: +1` / `VOTE: -1` form and the maker-checker
+ * form (`VERDICT: PASS|FAIL|INCONCLUSIVE` + `CHECKS:` / `ISSUES:` /
+ * `BLOCKED_BY:` / `NEXT_PROBE:`).
+ *
+ * Fail-closed: a reply that does not clearly approve is never a pass, and when
+ * the explicit verdict and the vote tokens disagree the more conservative one
+ * wins (a `VERDICT: PASS` next to a `-1` is a fail).
  */
 export function parseReviewVerdict(text: string): IReviewDecision {
 	const raw = (text || '').trim();
+	const explicit = parseVerdictWord(raw);
 	const plusMatch = PLUS_ONE.exec(raw);
 	const minusMatch = MINUS_ONE.exec(raw);
 
-	let vote: 1 | -1;
+	let voteKind: ReviewVerdictKind | undefined;
 	if (minusMatch && !plusMatch) {
-		vote = -1;
+		voteKind = 'fail';
 	} else if (plusMatch && !minusMatch) {
-		vote = 1;
+		voteKind = 'pass';
 	} else if (plusMatch && minusMatch) {
 		// Both tokens present: the first one wins (e.g. "VOTE: -1 ... not +1").
-		vote = (plusMatch.index ?? 0) < (minusMatch.index ?? 0) ? 1 : -1;
-	} else {
-		vote = -1;
+		voteKind = (plusMatch.index ?? 0) < (minusMatch.index ?? 0) ? 'pass' : 'fail';
 	}
+
+	const verdict: ReviewVerdictKind = explicit && voteKind
+		? conservativeVerdict(explicit, voteKind)
+		: (explicit ?? voteKind ?? 'fail');
+	const vote: 1 | -1 = verdict === 'pass' ? 1 : -1;
 
 	let reason = '';
 	const labelled = raw.match(/(?:reason|理由)\s*[:：]\s*([\s\S]+)/i);
@@ -475,9 +661,158 @@ export function parseReviewVerdict(text: string): IReviewDecision {
 		reason = raw.replace(/(^|[^\w])[+-]1([^\w]|$)/g, ' ').replace(/\s+/g, ' ').trim();
 	}
 	if (!reason) {
-		reason = vote === 1 ? 'approved' : 'rejected without a stated reason';
+		reason = verdict === 'pass'
+			? 'approved'
+			: verdict === 'inconclusive'
+				? 'inconclusive without a stated reason'
+				: 'rejected without a stated reason';
 	}
-	return { vote, reason };
+
+	const checks = parseChecks(raw);
+	const issues = parseIssues(raw);
+	const blockedBy = parseScalar(raw, ['blocked[_-]?by', '阻塞']);
+	const nextProbe = parseScalar(raw, ['next[_-]?probe', '下一步']);
+
+	return {
+		vote,
+		verdict,
+		reason,
+		...(checks.length > 0 ? { checks } : {}),
+		...(issues.length > 0 ? { issues } : {}),
+		...(blockedBy ? { blockedBy } : {}),
+		...(nextProbe ? { nextProbe } : {}),
+	};
+}
+
+/**
+ * Markers that show a reviewer pointed at something re-checkable.
+ *
+ * The maker-checker rule is "no evidence, no PASS": a reviewer that only says
+ * "looks fine" has not verified anything, and letting it approve is worse than
+ * having no gate at all. A check with expected/actual/evidence, a `file:line`,
+ * a command with an exit code or a test tally all count.
+ */
+const EVIDENCE_MARKERS: readonly RegExp[] = [
+	/\bevidence\b/i,
+	/\bexpected\b/i,
+	/\bactual\b/i,
+	/\bexit\s*(?:code|=)\s*\d+/i,
+	/\bcmd\b/i,
+	/\b(?:pytest|npm|node|git|make|cmake|ninja|bash|sh|python3?)\b/i,
+	/[\w./-]+\.\w+:\d+/,                       // file:line
+	/\b\d+\s+(?:passed|failed|skipped)\b/i,    // test tally
+	/\bdiff\b/i,
+	/\bline\s+\d+/i,
+];
+
+/** True when the reviewer backed its verdict with something re-checkable. */
+export function hasReviewEvidence(decision: IReviewDecision, rawText?: string): boolean {
+	if (decision.checks?.some(c => c.evidence || c.actual || c.expected)) return true;
+	const text = rawText ?? decision.reason ?? '';
+	return EVIDENCE_MARKERS.some(rx => rx.test(text));
+}
+
+/**
+ * Apply the "no evidence, no PASS" gate.
+ *
+ * A PASS that cites nothing verifiable is downgraded to `inconclusive` (never
+ * to `fail`): the work is not rejected, it is sent back for a review that
+ * actually checks something. FAIL and INCONCLUSIVE pass through untouched.
+ */
+export function gateReviewDecision(decision: IReviewDecision, rawText?: string): IReviewDecision {
+	const verdict = decisionVerdict(decision);
+	if (verdict !== 'pass') return { ...decision, verdict };
+	if (hasReviewEvidence(decision, rawText)) return { ...decision, verdict };
+	return {
+		...decision,
+		verdict: 'inconclusive',
+		vote: -1,
+		reason: `PASS without evidence — ${decision.reason || 'no check, no file:line, no command'}`,
+		blockedBy: 'reviewer gave PASS without any verifiable evidence',
+	};
+}
+
+/**
+ * Fingerprint of a work output, used to detect a revision that changed nothing.
+ *
+ * The diff is the real signal; when a work has no diff (a `target: none` run
+ * that only reports) the summary stands in for it. Two identical fingerprints
+ * mean the next review round would see exactly what the last one rejected.
+ */
+export function outputFingerprint(output: IWorkOutput | undefined): string {
+	if (!output) return '';
+	return (output.diff ?? output.summary ?? '').trim();
+}
+
+// ---------------------------------------------------------------------------
+// Routing: when is multi-agent worth it?
+// ---------------------------------------------------------------------------
+
+export interface IRouteDecision {
+	readonly useMultiAgent: boolean;
+	readonly reason: string;
+}
+
+/** Capability domains — a task touching two or more is cross-domain. */
+const ROUTE_DOMAINS: ReadonlyArray<readonly [string, RegExp]> = [
+	['build', /编译|构建|build|cmake|ninja|打包|出包/i],
+	['verify', /验证|测试|回归|test|pytest|bat_test|通过率|用例|pass rate/i],
+	['repo', /\bMR\b|合并请求|patch|提交|commit|push|推送|gerrit|gitlab|refs\/for|提\s*pr|\bPR\b/i],
+	['debug', /排查|根因|定位|调试|debug|分诊|triage|investigate|root cause/i],
+	['doc', /文档|规格|\bISA\b|spec|设计文档/i],
+	['sim', /仿真|模拟器|gcusim|logicsim|dracsim|caps|primo/i],
+	['llvm', /llvm|efgcu|triton|kurama|lowering|\bIR\b/i],
+];
+
+const ROUTE_VERB = /帮我|帮忙|跑|做|改|修|验证|编译|构建|排查|查|写|提|走|完成|搞定|处理|分析|定位|测试|生成|创建|更新|准备|弄|整理|回归|复现|fix|add|implement|refactor|build|test|debug|verify|run|update|create|write|migrate|port|investigate/i;
+
+/** "先…再…" / "编译…验证" — a chain of steps in one request. */
+const ROUTE_CHAIN = /(先|第一步|首先).{0,80}(再|然后|接着|之后|第二步|最后)|(编译|构建|build).{0,40}(验证|测试|回归|test|verify)|(验证|测试|回归|test).{0,40}(修复|重新编译|再编译|fix)/i;
+
+/** End-to-end / closed-loop wording. */
+const ROUTE_LOOP = /端到端|全流程|完整(链路|流程)|闭环|走一遍|跑通|跑完整|全链路|pipeline|end.to.end|最后.{0,10}(MR|合并请求)/i;
+
+/** Explicit request for the multi-agent workflow. */
+const ROUTE_EXPLICIT = /多\s*agent|multi-?agent|subagent|子\s*agent|编排|orchestrat|拆解|并行(处理|跑|做)/i;
+
+/** A pure question that does not ask for any work. */
+const ROUTE_PURE_QUESTION = /^(请问|问一下|什么是|为什么|怎么理解|如何理解|解释一下|介绍一下|说明一下|能否|是否|可以吗|what is|why |how does|explain)/i;
+
+/**
+ * Decide whether a prompt should go through the multi-agent workflow.
+ *
+ * The practice write-up is explicit about this: a simple, single-point problem
+ * is better served by ONE agent (shorter context, less overhead), while a long,
+ * cross-domain / cross-repo task is what the 一拖 N workflow is for. Spawning
+ * three agents for "what does this flag do" only burns tokens.
+ *
+ * Fail-safe: anything that looks like real work defaults to multi-agent; only
+ * clearly single-point prompts are routed to the single-agent loop.
+ */
+export function shouldUseMultiAgent(prompt: string): IRouteDecision {
+	const p = (prompt || '').trim();
+	if (!p) return { useMultiAgent: false, reason: 'empty prompt' };
+	if (p.startsWith('/')) return { useMultiAgent: false, reason: 'slash command' };
+
+	const domains = ROUTE_DOMAINS.filter(([, rx]) => rx.test(p)).map(([name]) => name);
+	const hasVerb = ROUTE_VERB.test(p);
+
+	// A short concept question is single-agent even when it mentions
+	// "multi-agent" — asking what it is does not need three agents.
+	if (ROUTE_PURE_QUESTION.test(p) && p.length < 80 && domains.length < 2) {
+		return { useMultiAgent: false, reason: 'single-point question' };
+	}
+	if (ROUTE_EXPLICIT.test(p)) return { useMultiAgent: true, reason: 'explicit multi-agent request' };
+	if (ROUTE_CHAIN.test(p)) return { useMultiAgent: true, reason: 'multi-step chain' };
+	if (ROUTE_LOOP.test(p)) return { useMultiAgent: true, reason: 'end-to-end / closed-loop task' };
+
+	if (domains.length >= 2 && hasVerb) {
+		return { useMultiAgent: true, reason: `cross-domain task (${domains.join('+')})` };
+	}
+	if (p.length >= 80 && hasVerb) {
+		return { useMultiAgent: true, reason: 'long task' };
+	}
+	return { useMultiAgent: false, reason: 'single-point task' };
 }
 
 // ---------------------------------------------------------------------------
@@ -487,17 +822,34 @@ export function parseReviewVerdict(text: string): IReviewDecision {
 export interface IMultiAgentOptions {
 	/** Number of agent slots (default 3). */
 	agentCount?: number;
-	/** Max review rounds per work before it is marked rejected (default 3). */
+	/**
+	 * Max review rounds per work before it is marked rejected (default 5).
+	 *
+	 * Five is the maker-checker cap: after five FAIL → fix → re-check rounds
+	 * without new information the loop stops and the work is reported, instead
+	 * of burning rounds on the same verdict.
+	 */
 	maxReviewRounds?: number;
 	isolation: IIsolationSpec;
 	runnerFactory: AgentSlotRunnerFactory;
 	onEvent?: (event: IMultiAgentEvent) => void;
+	/**
+	 * Optional audit-trail sink (append-only JSONL + markdown, see
+	 * `agentMultiAgentTrace.ts`). Every dispatch / return / review / retry /
+	 * decision is recorded so a run can be reviewed and resumed afterwards.
+	 */
+	trace?: IMultiAgentTraceSink;
 	/**
 	 * Called by `cancel()` so the owner can abort in-flight slot work (the
 	 * runners' AgentLoops). Without it, cancel only takes effect after the
 	 * current round finishes.
 	 */
 	onCancel?: () => void;
+}
+
+/** Minimal trace sink contract (kept here so the orchestrator stays pure). */
+export interface IMultiAgentTraceSink {
+	event(type: string, payload?: Record<string, unknown>): void;
 }
 
 export type IMultiAgentEvent =
@@ -551,7 +903,12 @@ export class MultiAgentOrchestrator {
 
 	constructor(private readonly _options: IMultiAgentOptions) {
 		this._agentCount = Math.max(1, _options.agentCount ?? 3);
-		this._maxReviewRounds = Math.max(1, _options.maxReviewRounds ?? 3);
+		this._maxReviewRounds = Math.max(1, _options.maxReviewRounds ?? 5);
+	}
+
+	/** Record one audit-trail event; a broken sink never breaks the run. */
+	private _trace(type: string, payload: Record<string, unknown>): void {
+		try { this._options.trace?.event(type, payload); } catch { /* trace is best effort */ }
 	}
 
 	/**
@@ -604,19 +961,96 @@ export class MultiAgentOrchestrator {
 		// `this._queue` stays live: `queueWork()` may append while a round runs.
 		this._queue = [...this._queue, ...works];
 		let round = 0;
+		/** Works that finished (any status) and works that were approved. */
+		const doneIds = new Set<string>();
+		const approvedIds = new Set<string>();
+
+		this._trace('task_start', {
+			goal: works.map(w => w.title).join('; '),
+			works: works.map(w => ({
+				id: w.id, title: w.title, target: w.target || 'none',
+				scope: w.scope, dependsOn: w.dependsOn,
+			})),
+			agents: this._agentCount,
+			maxReviewRounds: this._maxReviewRounds,
+			isolation: { mode: this._options.isolation.mode, rootDir: this._options.isolation.rootDir },
+		});
 
 		try {
 			while (this._queue.length > 0 && !this._cancelled) {
+				// Dependency graph: a work runs only when every dependency was
+				// APPROVED. A dependency that finished without approval blocks the
+				// dependent — running it would build on a missing input.
+				const blockedNow: Array<{ work: IWorkItem; reason: string }> = [];
+				const pending: IWorkItem[] = [];
+				for (const w of this._queue) {
+					const badDep = (w.dependsOn || []).find(d => doneIds.has(d) && !approvedIds.has(d));
+					if (badDep) blockedNow.push({ work: w, reason: `dependency ${badDep} was not approved` });
+					else pending.push(w);
+				}
+				if (blockedNow.length > 0) {
+					this._queue = pending;
+					const blockedResults: IWorkResult[] = blockedNow.map(({ work, reason }) => {
+						this._trace('decision', {
+							workId: work.id, question: 'run or skip?',
+							chosen: 'skip — dependency not approved', rationale: reason,
+						});
+						return {
+							work, workerSlot: -1, workerName: 'orchestrator',
+							status: 'failed' as const, rounds: 0, verdicts: [], error: reason,
+						};
+					});
+					results.push(...blockedResults);
+					this._emit({ type: 'round-end', round, results: blockedResults });
+					continue;
+				}
+
+				const runnable = this._queue.filter(w => (w.dependsOn || []).every(d => approvedIds.has(d)));
+				if (runnable.length === 0) {
+					// Nothing can run while the queue is not empty: a dependency
+					// cycle, or a dependency that never existed.
+					const stuck: IWorkResult[] = this._queue.map(work => {
+						const reason = 'dependency cycle or unsatisfiable dependency';
+						this._trace('decision', {
+							workId: work.id, question: 'run or skip?',
+							chosen: 'skip — no runnable work', rationale: reason,
+						});
+						return {
+							work, workerSlot: -1, workerName: 'orchestrator',
+							status: 'failed' as const, rounds: 0, verdicts: [], error: reason,
+						};
+					});
+					this._queue = [];
+					results.push(...stuck);
+					this._emit({ type: 'round-end', round, results: stuck });
+					break;
+				}
+
 				round++;
-				const batch = this._queue.splice(0, this._agentCount);
+				const batch = runnable.slice(0, this._agentCount);
+				this._queue = this._queue.filter(w => !batch.includes(w));
 				const assignments = batch.map((work, i) => ({ work, slot: slots[i] }));
 				this._emit({ type: 'round-start', round, workIds: batch.map(w => w.id) });
 
 				// Phase 1: each assigned slot does its own work in its isolated env.
 				const outputs = await Promise.all(assignments.map(async ({ work, slot }) => {
 					this._emit({ type: 'work-start', round, workId: work.id, slot: slot.index, agent: slot.name });
+					this._trace('step_start', {
+						workId: work.id, round, title: work.title, intent: work.description,
+					});
+					this._trace('dispatch', {
+						workId: work.id, round, agent: slot.name, slot: slot.index,
+						brief: work.description, target: work.target || 'none',
+						repo: work.repo, branch: work.branch,
+						scope: work.scope, dependsOn: work.dependsOn,
+					});
 					try {
 						const output = await locks[slot.index].run(() => slot.runner.runWork(work));
+						this._trace('return', {
+							workId: work.id, round, agent: slot.name,
+							status: output.success ? 'ok' : 'failed',
+							summary: output.summary, artifacts: output.artifacts, error: output.error,
+						});
 						this._emit({
 							type: 'work-done', round, workId: work.id, slot: slot.index,
 							agent: slot.name, success: output.success, error: output.error,
@@ -625,6 +1059,9 @@ export class MultiAgentOrchestrator {
 					} catch (err) {
 						const message = (err as Error).message || String(err);
 						const output: IWorkOutput = { summary: '', success: false, error: message };
+						this._trace('return', {
+							workId: work.id, round, agent: slot.name, status: 'failed', error: message,
+						});
 						this._emit({
 							type: 'work-done', round, workId: work.id, slot: slot.index,
 							agent: slot.name, success: false, error: message,
@@ -644,10 +1081,22 @@ export class MultiAgentOrchestrator {
 					return this._reviewAndFinalize(work, slot, output, slots, locks);
 				}));
 
+				for (const r of roundResults) {
+					doneIds.add(r.work.id);
+					if (r.status === 'approved') approvedIds.add(r.work.id);
+				}
 				results.push(...roundResults);
 				this._emit({ type: 'round-end', round, results: roundResults });
 			}
 		} finally {
+			const openItems = results
+				.filter(r => r.status !== 'approved')
+				.map(r => `${r.work.id}: ${r.status}${r.error ? ` — ${r.error}` : ''}`);
+			this._trace('task_end', {
+				result: results.length > 0 && openItems.length === 0 ? 'success' : (this._cancelled ? 'aborted' : 'failed'),
+				summary: `${results.filter(r => r.status === 'approved').length}/${results.length} work(s) approved`,
+				openItems,
+			});
 			for (const slot of slots) {
 				try { slot.runner.dispose(); } catch { /* best effort */ }
 				try { await slot.environment.dispose(); } catch { /* best effort */ }
@@ -671,6 +1120,12 @@ export class MultiAgentOrchestrator {
 		let rounds = 0;
 		const verdicts: IReviewVerdict[] = [];
 		let approved = false;
+		/** Set when a revision produced an identical result: stop burning rounds. */
+		let stalled: string | undefined;
+		/** Hint handed to the reviewers after an INCONCLUSIVE round. */
+		let probeHint: string | undefined;
+		/** At most one probe round per work: gather evidence, then decide. */
+		let probeRounds = 0;
 
 		// The other two agents always review, regardless of whether they were
 		// assigned a work item in this round.
@@ -684,14 +1139,20 @@ export class MultiAgentOrchestrator {
 			});
 			const roundVerdicts = await Promise.all(reviewers.map(async reviewer => {
 				try {
-					const decision = await locks[reviewer.index].run(() => reviewer.runner.review(work, output));
+					const decision = await locks[reviewer.index].run(() => reviewer.runner.review(work, output, probeHint));
+					const verdict = decisionVerdict(decision);
 					return {
 						reviewerSlot: reviewer.index,
 						reviewerName: reviewer.name,
 						workId: work.id,
-						vote: decision.vote,
+						vote: verdict === 'pass' ? 1 as const : -1 as const,
+						verdict,
 						reason: decision.reason,
 						round: rounds,
+						checks: decision.checks,
+						issues: decision.issues,
+						blockedBy: decision.blockedBy,
+						nextProbe: decision.nextProbe,
 					} as IReviewVerdict;
 				} catch (err) {
 					return {
@@ -699,6 +1160,7 @@ export class MultiAgentOrchestrator {
 						reviewerName: reviewer.name,
 						workId: work.id,
 						vote: -1 as const,
+						verdict: 'fail' as const,
 						reason: `review failed: ${(err as Error).message || String(err)}`,
 						round: rounds,
 					} as IReviewVerdict;
@@ -706,24 +1168,78 @@ export class MultiAgentOrchestrator {
 			}));
 			verdicts.push(...roundVerdicts);
 			this._emit({ type: 'review', round: rounds, workId: work.id, verdicts: roundVerdicts });
+			for (const v of roundVerdicts) {
+				this._trace('review', {
+					workId: work.id, round: rounds, reviewer: v.reviewerName,
+					verdict: v.verdict, reason: v.reason,
+					checks: v.checks, issues: v.issues, blockedBy: v.blockedBy,
+				});
+			}
 
-			if (roundVerdicts.every(v => v.vote === 1)) {
+			// Only an explicit PASS from every reviewer approves the work.
+			// INCONCLUSIVE is not an approval: nobody verified it.
+			if (roundVerdicts.every(v => v.verdict === 'pass')) {
 				approved = true;
 				break;
 			}
 
-			// At least one -1: feed every rejection reason back to the worker.
 			// No point revising after the final review round — the revision would
 			// never be reviewed again.
-			if (rounds >= this._maxReviewRounds) break;
+			if (rounds >= this._maxReviewRounds) {
+				this._trace('decision', {
+					workId: work.id, round: rounds,
+					question: 'keep revising or stop?',
+					chosen: 'stop — review round cap reached',
+					rationale: `no PASS after ${rounds} round(s) (cap ${this._maxReviewRounds})`,
+					evidence: roundVerdicts.map(v => `${v.reviewerName}:${v.verdict}`).join(', '),
+				});
+				break;
+			}
+
+			// Graph branch: INCONCLUSIVE is "nobody could verify", not "the work
+			// is wrong". Sending it back to the worker as a code change is the
+			// wrong move — the reviewer has to gather the missing evidence first.
+			// One probe round re-reviews the SAME output with the reviewer's own
+			// next_probe; only if that still cannot decide do we fall through to
+			// the normal revise path.
+			const nonPass = roundVerdicts.filter(v => v.verdict !== 'pass');
+			const anyFail = nonPass.some(v => v.verdict === 'fail');
+			const probes = nonPass
+				.filter(v => v.verdict === 'inconclusive' && v.nextProbe)
+				.map(v => v.nextProbe as string);
+			if (!anyFail && probes.length > 0 && probeRounds < 1) {
+				probeRounds++;
+				probeHint = `A previous review of this work was INCONCLUSIVE. Run this probe before voting: ${probes.join(' | ')}`;
+				this._trace('decision', {
+					workId: work.id, round: rounds,
+					question: 'revise the worker or gather evidence first?',
+					chosen: 'probe — re-review the same output with the reviewer probe',
+					rationale: 'INCONCLUSIVE means nobody could verify the work, not that the work is wrong',
+					evidence: probes.join(' | '),
+				});
+				continue;
+			}
+
+			// At least one non-pass: feed every reason back to the worker.
 			const feedback = roundVerdicts
-				.filter(v => v.vote === -1)
-				.map(v => `[${v.reviewerName}] ${v.reason}`)
+				.filter(v => v.verdict !== 'pass')
+				.map(v => `[${v.reviewerName}] ${v.verdict.toUpperCase()}: ${v.reason}`
+					+ (v.issues && v.issues.length > 0
+						? '\n' + v.issues.map(i => `  - ${i.where ? `${i.where}: ` : ''}${i.problem}${i.needs ? ` (needs: ${i.needs})` : ''}`).join('\n')
+						: '')
+					+ (v.blockedBy ? `\n  blocked by: ${v.blockedBy}` : ''))
 				.join('\n');
 			this._emit({
 				type: 'revise', round: rounds, workId: work.id,
 				slot: worker.index, agent: worker.name, feedback,
 			});
+			this._trace('retry', {
+				workId: work.id, round: rounds, attempt: rounds + 1,
+				changed: ['worker revision from reviewer feedback'],
+				predict: 'the revision addresses every issue above and passes the next review',
+				feedback,
+			});
+			const before = outputFingerprint(output);
 			try {
 				output = await locks[worker.index].run(() => worker.runner.runWork(work, feedback, output));
 			} catch (err) {
@@ -732,6 +1248,21 @@ export class MultiAgentOrchestrator {
 					status: 'failed', rounds, verdicts, output,
 					error: (err as Error).message || String(err),
 				};
+			}
+			// No new information: the worker produced the exact same result, so
+			// the next review round would repeat the same verdict. Stop here
+			// instead of burning the remaining rounds (maker-checker rule:
+			// "没有新信息的重复重试直接停").
+			if (outputFingerprint(output) === before) {
+				stalled = 'no new information: the revision produced an identical result';
+				this._trace('decision', {
+					workId: work.id, round: rounds,
+					question: 'retry again or stop?',
+					chosen: 'stop — the revision produced an identical result',
+					rationale: 'another review round would repeat the same verdict',
+					evidence: `fingerprint unchanged after round ${rounds}`,
+				});
+				break;
 			}
 		}
 
@@ -747,13 +1278,14 @@ export class MultiAgentOrchestrator {
 			// and the next iteration (or the user) needs it on disk. Without this
 			// the diff only lived in the throwaway worktree.
 			const patchFile = await this._exportRejectedPatch(worker, work, locks);
+			if (patchFile) this._trace('artifact', { workId: work.id, path: patchFile, kind: 'patch' });
 			return {
 				work, workerSlot: worker.index, workerName: worker.name,
 				status: 'rejected', rounds, verdicts, output, patchFile,
 				// Surface the worker's own error (e.g. an LLM/API failure) on the
 				// result: without this the rejection looks like a pure review
 				// verdict and the real cause is only buried in `output.error`.
-				error: output.error,
+				error: output.error ?? stalled,
 			};
 		}
 
@@ -769,6 +1301,15 @@ export class MultiAgentOrchestrator {
 			type: 'finalize', workId: work.id, slot: worker.index,
 			agent: worker.name, result: finalize,
 		});
+		if (finalize.patchFile) {
+			this._trace('artifact', { workId: work.id, path: finalize.patchFile, kind: 'patch' });
+		}
+		if (finalize.patchUrl) {
+			this._trace('artifact', { workId: work.id, path: finalize.patchUrl, kind: 'gerrit' });
+		}
+		if (finalize.mrUrl) {
+			this._trace('artifact', { workId: work.id, path: finalize.mrUrl, kind: 'mr' });
+		}
 
 		return {
 			work, workerSlot: worker.index, workerName: worker.name,

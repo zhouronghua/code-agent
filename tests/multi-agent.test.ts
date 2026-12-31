@@ -33,7 +33,28 @@ import {
 	MultiAgentOrchestrator,
 	buildIsolatedEnv,
 	parseReviewVerdict,
+	gateReviewDecision,
+	hasReviewEvidence,
+	decisionVerdict,
+	outputFingerprint,
+	shouldUseMultiAgent,
 } from 'vs/workbench/contrib/agent/common/agentMultiAgent';
+import {
+	MultiAgentTrace,
+	traceDirFor,
+	findTraceDir,
+	listTraceDirs,
+	readTraceEvents,
+	readTraceMeta,
+	renderTraceMarkdown,
+	summarizeTrace,
+	nextTraceAction,
+} from 'vs/workbench/contrib/agent/common/agentMultiAgentTrace';
+import {
+	buildDecomposePrompt,
+	parseDecomposedWorks,
+	extractJsonArray,
+} from '../vs-core/node-runtime/multiAgentPlanner';
 import {
 	buildWorkPrompt,
 	buildReviewPrompt,
@@ -42,6 +63,7 @@ import {
 	parseCiStatus,
 	exportWorkspacePatch,
 	resolveFinalizeOutcome,
+	workArtifactsDir,
 } from '../vs-core/node-runtime/multiAgentRunner';
 import {
 	stripAnsi,
@@ -218,6 +240,8 @@ class FakeRunner implements IAgentSlotRunner {
 	reviewCalls: Array<{ workId: string; reviewer: string; round: number }> = [];
 	/** Diff each reviewer was shown, per round — proves revisions are re-reviewed. */
 	reviewedDiffs: Array<{ workId: string; reviewer: string; round: number; diff?: string }> = [];
+	/** Probe hints handed to a reviewer (INCONCLUSIVE → probe round). */
+	reviewHints: Array<{ workId: string; reviewer: string; round: number; hint: string }> = [];
 	patchExportCalls: string[] = [];
 	finalizeCalls: string[] = [];
 	disposed = false;
@@ -234,11 +258,12 @@ class FakeRunner implements IAgentSlotRunner {
 		return { summary: `done ${work.id}${feedback ? ' (revised)' : ''}`, success: true };
 	}
 
-	async review(work: IWorkItem, output: IWorkOutput): Promise<IReviewDecision> {
+	async review(work: IWorkItem, output: IWorkOutput, hint?: string): Promise<IReviewDecision> {
 		const round = (this._reviewRounds.get(work.id) || 0) + 1;
 		this._reviewRounds.set(work.id, round);
 		this.reviewCalls.push({ workId: work.id, reviewer: this.slot.name, round });
 		this.reviewedDiffs.push({ workId: work.id, reviewer: this.slot.name, round, diff: output.diff });
+		if (hint) this.reviewHints.push({ workId: work.id, reviewer: this.slot.name, round, hint });
 		if (this._script.verdict) return this._script.verdict(work.id, this.slot.index, round);
 		return { vote: 1, reason: 'ok' };
 	}
@@ -497,7 +522,9 @@ console.log('\n[5] prompt builders');
 
 	const rp = buildReviewPrompt(work('w1'), { summary: 'changed x', diff: '+a\n-b', success: true }, 'agent-2', 'agent-1');
 	ok(rp.includes('READ-ONLY'), 'review prompt is read-only');
-	ok(rp.includes('VOTE: +1') && rp.includes('VOTE: -1'), 'review prompt asks for +1/-1');
+	ok(rp.includes('VERDICT: PASS | FAIL | INCONCLUSIVE'), 'review prompt asks for the structured verdict');
+	ok(rp.includes('CHECKS:') && rp.includes('ISSUES:'), 'review prompt asks for checks + issues');
+	ok(rp.includes('NOT evidence'), 'review prompt marks the worker summary as a claim, not evidence');
 	ok(rp.includes('+a\n-b'), 'review prompt includes the diff');
 
 	const gp = buildFinalizePrompt(work('w1', { target: 'gerrit', branch: 'main' }), { summary: 'ok', success: true }, env);
@@ -1264,6 +1291,358 @@ console.log('\n[10d] AgentSessionManager persists the multi-agent run state');
 	eq(loaded?.multiAgent?.works?.[0]?.status, 'approved', 'work status persisted');
 	eq(loaded?.multiAgent?.works?.[0]?.patchFile, '/tmp/iso/patches/work-1.patch', 'patch file persisted');
 	eq(loaded?.multiAgent?.isolation.rootDir, '/tmp/iso', 'isolation root persisted');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 11. Structured verdicts (maker-checker contract) + evidence gate
+// ---------------------------------------------------------------------------
+
+console.log('\n[11] structured verdicts + evidence gate');
+{
+	const pass = parseReviewVerdict([
+		'VERDICT: PASS',
+		'Reason: the fix matches the reference',
+		'CHECKS:',
+		'- c1 | criterion: dot matches reference | result: PASS | expected: 1e-3 | actual: 2e-4 | evidence: tests/test_dot.py:42 exit=0',
+	].join('\n'));
+	eq(pass.verdict, 'pass', 'VERDICT: PASS parsed');
+	eq(pass.vote, 1, 'PASS maps to +1');
+	eq(pass.checks?.length, 1, 'one check parsed');
+	eq(pass.checks?.[0].criterion, 'dot matches reference', 'check criterion parsed');
+	eq(pass.checks?.[0].result, 'pass', 'check result parsed');
+	eq(pass.checks?.[0].evidence, 'tests/test_dot.py:42 exit=0', 'check evidence keeps its file:line');
+
+	const fail = parseReviewVerdict([
+		'VERDICT: FAIL',
+		'Reason: no regression test',
+		'ISSUES:',
+		'- i1 | where: tests/test_dot.py:1 | problem: no regression test | needs: add one',
+	].join('\n'));
+	eq(fail.verdict, 'fail', 'VERDICT: FAIL parsed');
+	eq(fail.vote, -1, 'FAIL maps to -1');
+	eq(fail.issues?.length, 1, 'one issue parsed');
+	eq(fail.issues?.[0].where, 'tests/test_dot.py:1', 'issue location parsed');
+	eq(fail.issues?.[0].needs, 'add one', 'issue needs parsed');
+
+	const inc = parseReviewVerdict([
+		'VERDICT: INCONCLUSIVE',
+		'Reason: could not run the simulator',
+		'BLOCKED_BY: gcusim not installed',
+		'NEXT_PROBE: run pytest -k dot',
+	].join('\n'));
+	eq(inc.verdict, 'inconclusive', 'VERDICT: INCONCLUSIVE parsed');
+	eq(inc.vote, -1, 'INCONCLUSIVE is not an approval');
+	eq(inc.blockedBy, 'gcusim not installed', 'blocked_by parsed');
+	eq(inc.nextProbe, 'run pytest -k dot', 'next_probe parsed');
+
+	// A PASS next to a -1 is a contradiction: the conservative verdict wins.
+	const conflict = parseReviewVerdict('VERDICT: PASS\nVOTE: -1\nReason: not sure');
+	eq(conflict.verdict, 'fail', 'contradicting PASS + -1 fails closed');
+
+	// "no evidence, no PASS"
+	const bare = parseReviewVerdict('VOTE: +1\nReason: looks fine');
+	eq(bare.verdict, 'pass', 'parser is faithful: bare +1 is a pass');
+	eq(hasReviewEvidence(bare, 'VOTE: +1\nReason: looks fine'), false, 'bare +1 cites no evidence');
+	const gated = gateReviewDecision(bare, 'VOTE: +1\nReason: looks fine');
+	eq(gated.verdict, 'inconclusive', 'a PASS with no evidence is downgraded to INCONCLUSIVE');
+	eq(gated.vote, -1, 'the downgraded verdict is not an approval');
+	ok((gated.blockedBy || '').includes('evidence'), 'the downgrade says why');
+
+	const cited = parseReviewVerdict('VOTE: +1\nReason: tests/test_dot.py:42 passes, pytest 40 passed');
+	eq(gateReviewDecision(cited, 'VOTE: +1\nReason: tests/test_dot.py:42 passes, pytest 40 passed').verdict,
+		'pass', 'a PASS that cites file:line + a test tally survives the gate');
+
+	const failed = parseReviewVerdict('VERDICT: FAIL\nReason: broken');
+	eq(gateReviewDecision(failed, 'VERDICT: FAIL\nReason: broken').verdict, 'fail', 'FAIL passes through the gate');
+
+	eq(decisionVerdict({ vote: 1, reason: 'ok' }), 'pass', 'a legacy decision defaults to pass');
+	eq(decisionVerdict({ vote: -1, reason: 'no' }), 'fail', 'a legacy -1 defaults to fail');
+}
+
+// ---------------------------------------------------------------------------
+// 12. Orchestrator: INCONCLUSIVE, probe round, no-new-info stop, dependencies
+// ---------------------------------------------------------------------------
+
+console.log('\n[12a] INCONCLUSIVE is never an approval');
+{
+	const root = tmpRoot('inc');
+	const { orchestrator, runners } = makeOrchestrator(root, {
+		verdict: () => ({ vote: -1, verdict: 'inconclusive', reason: 'could not verify', blockedBy: 'no simulator' }),
+	}, { maxReviewRounds: 1 });
+	const result = await orchestrator.run([work('w1')]);
+	const r = result.results[0];
+	eq(r.status, 'rejected', 'an inconclusive review does not approve the work');
+	eq(r.verdicts[0].verdict, 'inconclusive', 'the verdict kind is recorded');
+	eq(runners[0].finalizeCalls.length, 0, 'inconclusive work is not finalized');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[12b] INCONCLUSIVE + next_probe → probe round (same output, no worker revision)');
+{
+	const root = tmpRoot('probe');
+	const { orchestrator, runners } = makeOrchestrator(root, {
+		verdict: (workId, reviewerSlot, round) => {
+			if (round === 1) {
+				return {
+					vote: -1, verdict: 'inconclusive', reason: 'could not verify',
+					blockedBy: 'no log', nextProbe: 'run pytest -k dot',
+				};
+			}
+			return { vote: 1, verdict: 'pass', reason: 'probe passed', checks: [{ criterion: 'dot', result: 'pass', evidence: 'pytest exit=0' }] };
+		},
+	});
+	const result = await orchestrator.run([work('w1')]);
+	const r = result.results[0];
+
+	eq(r.status, 'approved', 'the probe round approved the work');
+	eq(r.rounds, 2, 'took 2 rounds (inconclusive + probe)');
+	eq(runners[0].workCalls.length, 1, 'the worker was NOT asked to revise');
+	ok(runners[1].reviewHints.some(h => h.hint.includes('run pytest -k dot')), 'the reviewer got the probe hint');
+	ok(runners[1].reviewHints.some(h => h.hint.includes('INCONCLUSIVE')), 'the probe hint explains why');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[12c] a revision that changes nothing stops early (no new information)');
+{
+	const root = tmpRoot('stall');
+	const { orchestrator, runners } = makeOrchestrator(root, {
+		verdict: () => ({ vote: -1, verdict: 'fail', reason: 'still broken' }),
+		work: (workId) => ({ summary: `edited ${workId}`, diff: '+same attempt', success: true }),
+	}, { maxReviewRounds: 5 });
+	const result = await orchestrator.run([work('bad')]);
+	const r = result.results[0];
+
+	eq(r.status, 'rejected', 'the work is rejected');
+	eq(r.rounds, 1, 'stopped after 1 round instead of burning all 5');
+	eq(runners[0].workCalls.length, 2, 'worker ran initial + 1 revision');
+	ok((r.error || '').includes('no new information'), 'the stop reason is surfaced');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[12d] dependency graph: a dependent work waits for its dependency');
+{
+	const root = tmpRoot('deps');
+	const events: any[] = [];
+	const { orchestrator } = makeOrchestrator(root, {}, { onEvent: e => events.push(e) });
+	const result = await orchestrator.run([
+		work('s1'),
+		work('s2', { dependsOn: ['s1'] }),
+	]);
+	ok(result.results.every(r => r.status === 'approved'), 'both works approved');
+	const roundStarts = events.filter(e => e.type === 'round-start');
+	eq(roundStarts.length, 2, '2 rounds: s1 then s2');
+	eq(roundStarts[0].workIds.join(','), 's1', 'round 1 runs only the dependency');
+	eq(roundStarts[1].workIds.join(','), 's2', 'round 2 runs the dependent');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[12e] a failed dependency blocks the dependent instead of running it');
+{
+	const root = tmpRoot('depfail');
+	const { orchestrator, runners } = makeOrchestrator(root, {
+		verdict: (workId) => workId === 's1'
+			? { vote: -1, verdict: 'fail', reason: 'broken' }
+			: { vote: 1, verdict: 'pass', reason: 'ok' },
+	}, { maxReviewRounds: 1 });
+	const result = await orchestrator.run([
+		work('s1'),
+		work('s2', { dependsOn: ['s1'] }),
+	]);
+	const s2 = result.results.find(r => r.work.id === 's2')!;
+	eq(s2.status, 'failed', 'the dependent work is not run');
+	ok((s2.error || '').includes('dependency s1'), 'the block reason names the dependency');
+	eq(runners.filter(r => r.workCalls.some(c => c.workId === 's2')).length, 0, 'no slot worked on s2');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[12f] a dependency cycle is reported, not deadlocked');
+{
+	const root = tmpRoot('cycle');
+	const { orchestrator } = makeOrchestrator(root, {});
+	const result = await orchestrator.run([
+		work('a', { dependsOn: ['b'] }),
+		work('b', { dependsOn: ['a'] }),
+	]);
+	eq(result.results.length, 2, 'both works get a result');
+	ok(result.results.every(r => r.status === 'failed'), 'both fail');
+	ok(result.results.every(r => (r.error || '').includes('cycle')), 'the reason is a dependency cycle');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 13. Audit trail (trace)
+// ---------------------------------------------------------------------------
+
+console.log('\n[13] MultiAgentTrace');
+{
+	const root = tmpRoot('trace');
+	const dir = traceDirFor(root, 'task-1');
+	const trace = new MultiAgentTrace(dir, {
+		taskId: 'task-1', goal: 'fix the dot kernel', startedAt: '2026-01-01T00:00:00+08:00',
+		agents: 3, isolation: { mode: 'dir', rootDir: root },
+		works: [{ id: 'w1', title: 'Work w1' }],
+	});
+	trace.event('task_start', { goal: 'fix the dot kernel' });
+	trace.event('dispatch', { workId: 'w1', agent: 'agent-1', brief: 'do w1' });
+	trace.event('return', { workId: 'w1', agent: 'agent-1', status: 'ok', summary: 'done' });
+	trace.event('review', { workId: 'w1', reviewer: 'agent-2', verdict: 'fail', reason: 'no test' });
+	trace.event('review', { workId: 'w1', reviewer: 'agent-3', verdict: 'pass', reason: 'ok' });
+	trace.event('decision', { workId: 'w1', question: 'retry?', chosen: 'yes', rationale: 'new info' });
+	trace.event('task_end', { result: 'failed', summary: '0/1 approved', openItems: ['w1: rejected'] });
+
+	ok(fs.existsSync(nodePath.join(dir, 'trace.jsonl')), 'trace.jsonl written');
+	ok(fs.existsSync(nodePath.join(dir, 'MARKDOWN.md')), 'MARKDOWN.md written');
+	ok(fs.existsSync(nodePath.join(dir, 'meta.json')), 'meta.json written');
+
+	const events = readTraceEvents(dir);
+	eq(events.length, 7, 'all 7 events read back');
+	eq(events[0].type, 'task_start', 'first event is task_start');
+	eq(events[6].type, 'task_end', 'last event is task_end');
+
+	const meta = readTraceMeta(dir);
+	eq(meta?.result, 'failed', 'meta records the result');
+	ok(!!meta?.endedAt, 'meta records the end time');
+
+	const sum = summarizeTrace(events);
+	eq(sum.dispatches, 1, 'summary counts dispatches');
+	eq(sum.reviews, 2, 'summary counts reviews');
+	eq(sum.pass, 1, 'summary counts pass verdicts');
+	eq(sum.fail, 1, 'summary counts fail verdicts');
+	eq(sum.decisions, 1, 'summary counts decisions');
+	eq(sum.result, 'failed', 'summary reports the result');
+
+	const md = renderTraceMarkdown(events, meta!);
+	ok(md.includes('fix the dot kernel'), 'markdown carries the goal');
+	ok(md.includes('FAIL') && md.includes('PASS'), 'markdown shows both verdicts');
+	ok(md.includes('no test'), 'markdown shows the review reason');
+
+	eq(nextTraceAction(events), 're-run the unfinished work(s): w1: rejected', 'next action names the open work');
+	eq(nextTraceAction([]), 'no events recorded yet', 'empty trace has a next action');
+
+	eq(findTraceDir(root, 'task-1'), dir, 'findTraceDir resolves an exact id');
+	eq(findTraceDir(root, 'task-'), dir, 'findTraceDir resolves a unique prefix');
+	eq(findTraceDir(root, 'nope'), undefined, 'findTraceDir returns undefined for an unknown id');
+	eq(listTraceDirs(root).length, 1, 'listTraceDirs lists the trace');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+console.log('\n[13b] the orchestrator writes the trace of a real run');
+{
+	const root = tmpRoot('trace-run');
+	const dir = traceDirFor(root, 'run-1');
+	const trace = new MultiAgentTrace(dir, {
+		taskId: 'run-1', goal: 'w1', startedAt: '2026-01-01T00:00:00+08:00',
+		agents: 3, isolation: { mode: 'dir', rootDir: root }, works: [{ id: 'w1', title: 'Work w1' }],
+	});
+	const runners: FakeRunner[] = [];
+	const orchestrator = new MultiAgentOrchestrator({
+		agentCount: 3,
+		maxReviewRounds: 2,
+		isolation: dirSpec(root),
+		trace,
+		runnerFactory: (slot) => {
+			const r = new FakeRunner(slot, {});
+			runners.push(r);
+			return r;
+		},
+	});
+	await orchestrator.run([work('w1')]);
+
+	const events = readTraceEvents(dir);
+	const types = events.map(e => e.type);
+	ok(types.includes('task_start'), 'task_start recorded');
+	ok(types.includes('step_start'), 'step_start recorded');
+	ok(types.includes('dispatch'), 'dispatch recorded');
+	ok(types.includes('return'), 'return recorded');
+	ok(types.includes('review'), 'review recorded');
+	ok(types.includes('task_end'), 'task_end recorded');
+	eq(summarizeTrace(events).result, 'success', 'the run is recorded as success');
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// 14. 一拖 N: task decomposition
+// ---------------------------------------------------------------------------
+
+console.log('\n[14] decomposition (一拖 N)');
+{
+	const prompt = buildDecomposePrompt('add 2D instruction support to triton', { maxWorks: 3, cwd: '/repo' });
+	ok(prompt.includes('add 2D instruction support to triton'), 'decompose prompt carries the task');
+	ok(prompt.includes('"dependsOn"'), 'decompose prompt asks for dependencies');
+	ok(prompt.includes('"scope"'), 'decompose prompt asks for a scope');
+	ok(prompt.includes('At most 3 sub-tasks'), 'decompose prompt caps the split');
+
+	const reply = [
+		'Here is the split:',
+		'```json',
+		'[',
+		'  {"id":"s1","title":"locate the failure","description":"find which component fails","scope":["kurama"],"dependsOn":[]},',
+		'  {"id":"s2","title":"fix the lowering","description":"fix the gemm lowering","scope":["llvm"],"dependsOn":["s1"]},',
+		'  {"id":"s3","title":"verify","description":"run the 2D case","scope":["gcusim"],"dependsOn":["s2","ghost"]}',
+		']',
+		'```',
+	].join('\n');
+	const works = parseDecomposedWorks(reply, { maxWorks: 3 });
+	eq(works.length, 3, '3 sub-tasks parsed from a fenced block');
+	eq(works[0].id, 's1', 'id parsed');
+	eq(works[0].scope?.join(','), 'kurama', 'scope parsed');
+	eq(works[1].dependsOn?.join(','), 's1', 'dependency parsed');
+	eq(works[2].dependsOn?.join(','), 's2', 'a dangling dependency is dropped');
+
+	eq(parseDecomposedWorks(reply, { maxWorks: 2 }).length, 2, 'maxWorks caps the split');
+	eq(parseDecomposedWorks('I cannot split this', { maxWorks: 3 }).length, 0, 'an unparseable reply yields no works');
+	eq(parseDecomposedWorks('[{"id":"x"}]', { maxWorks: 3 }).length, 0, 'an entry without a description is dropped');
+	eq(extractJsonArray('no array here'), undefined, 'extractJsonArray returns undefined without an array');
+	eq(extractJsonArray('prefix [1,2] suffix')?.length, 2, 'extractJsonArray finds a bare array');
+}
+
+// ---------------------------------------------------------------------------
+// 15. Routing: when is multi-agent worth it?
+// ---------------------------------------------------------------------------
+
+console.log('\n[15] shouldUseMultiAgent');
+{
+	eq(shouldUseMultiAgent('').useMultiAgent, false, 'empty prompt → single agent');
+	eq(shouldUseMultiAgent('/help').useMultiAgent, false, 'slash command → single agent');
+	eq(shouldUseMultiAgent('什么是 multi-agent？').useMultiAgent, false, 'a short concept question → single agent');
+	eq(shouldUseMultiAgent('请问这个 flag 是什么意思').useMultiAgent, false, 'a single-point question → single agent');
+	eq(shouldUseMultiAgent('用多 agent 帮我做这个').useMultiAgent, true, 'an explicit multi-agent request → multi-agent');
+	eq(shouldUseMultiAgent('先编译 gcusim 然后验证 caps').useMultiAgent, true, 'a chain → multi-agent');
+	eq(shouldUseMultiAgent('端到端跑通这个 case 并提 MR').useMultiAgent, true, 'an end-to-end task → multi-agent');
+	eq(shouldUseMultiAgent('排查 kurama 的 gemm 指令并验证 gcusim 仿真结果').useMultiAgent, true,
+		'a cross-domain task (llvm + sim + verify) → multi-agent');
+	eq(shouldUseMultiAgent('fix the dot kernel').useMultiAgent, false, 'a short single-point fix → single agent');
+}
+
+// ---------------------------------------------------------------------------
+// 16. Scope + artifacts in the prompts
+// ---------------------------------------------------------------------------
+
+console.log('\n[16] scope + artifacts');
+{
+	const root = tmpRoot('scope');
+	const env = new AgentEnvironment(0, dirSpec(root));
+	await env.prepare();
+
+	const wp = buildWorkPrompt(work('w1', { scope: ['kurama', 'gcusim'] }), env);
+	ok(wp.includes('Scope (stay inside it)'), 'work prompt states the scope');
+	ok(wp.includes('kurama, gcusim'), 'work prompt names the scope');
+	ok(wp.includes('Success criteria'), 'work prompt asks for a success criterion');
+	const artifacts = workArtifactsDir(env, 'w1');
+	ok(wp.includes(artifacts), 'work prompt names the shared artifact dir');
+	ok(artifacts.startsWith(nodePath.dirname(env.workspaceDir)), 'the artifact dir is outside the slot workspace');
+
+	const rp = buildReviewPrompt(work('w1'), { summary: 's', success: true }, 'agent-2', 'agent-1', artifacts, 'run pytest -k dot');
+	ok(rp.includes(artifacts), 'review prompt points at the artifact dir');
+	ok(rp.includes('Probe round'), 'review prompt carries the probe hint');
+	ok(rp.includes('run pytest -k dot'), 'review prompt carries the probe text');
+
+	eq(outputFingerprint({ summary: 'a', diff: '+x', success: true }), '+x', 'fingerprint prefers the diff');
+	eq(outputFingerprint({ summary: 'a', success: true }), 'a', 'fingerprint falls back to the summary');
+	eq(outputFingerprint(undefined), '', 'fingerprint of nothing is empty');
+
+	await env.dispose();
 	fs.rmSync(root, { recursive: true, force: true });
 }
 
